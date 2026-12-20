@@ -31,7 +31,7 @@ local CFG = {
   kickDodgeMs     = 350,
 
   -- 4. Utility AI & GOAP Offense (Kicks, Feints, Sidestep Dodges)
-  kickReach       = 1.55,
+  kickReach       = 1.65,
   kickLockMs      = 550,
   kickCooldownMs  = 2800,
   feintHoldMs     = 190,
@@ -39,6 +39,13 @@ local CFG = {
   sideDodgeDist   = 130,
   sideDodgeMs     = 350,
   sideDodgeCdMs   = 2600,
+
+  -- 5. Open-field approach steering (breaks conga lines & avoids getting stuck)
+  steerEnabled    = true,
+  steerMinDist    = 4.5,  -- stop steering and hand off to melee combat within 4.5m
+  steerMaxDist    = 35.0, -- only steer while closing distance (< 35m)
+  allySepDist     = 2.2,  -- personal space radius (m) to fan out from nearby allies
+  unstuckSpeed    = 0.6,  -- m/s threshold to detect a bot stuck on a tree/rock
 }
 
 math.randomseed(math.floor(getTime()))
@@ -80,6 +87,7 @@ local function saveUserConfig()
   f:write(string.format("  kickCooldownMs = %d,\n", CFG.kickCooldownMs))
   f:write(string.format("  feintCooldownMs = %d,\n", CFG.feintCooldownMs))
   f:write(string.format("  sideDodgeCdMs = %d,\n", CFG.sideDodgeCdMs))
+  f:write(string.format("  steerEnabled = %s,\n", tostring(CFG.steerEnabled)))
   f:write("}\n")
   f:close()
 end
@@ -252,6 +260,11 @@ local MENU_ITEMS = {
     get  = function() return (CFG.sideDodgeCdMs < 90000) and "ON" or "OFF" end,
     step = function() CFG.sideDodgeCdMs = (CFG.sideDodgeCdMs < 90000) and 999999 or 2600 end,
   },
+  {
+    name = "Field Line-Spread & Unstuck Steering",
+    get  = function() return CFG.steerEnabled and "ON" or "OFF" end,
+    step = function() CFG.steerEnabled = not CFG.steerEnabled end,
+  },
 }
 
 local function commitTypedValue()
@@ -420,6 +433,109 @@ local function getGoap(a)
   end
   return st
 end
+
+---------------------------------------------------------------- OPEN-FIELD STEERING (ANTI-CONGA & UNSTUCK)
+local steering       = {} -- [agent] = expire_ms
+local stuckSide      = {} -- [agent] = 1 (right) or -1 (left)
+
+-- Only allow open-field steering on outdoor field battles (skip sieges/towns/arenas)
+local isFieldMission = nil
+local function checkFieldMission()
+  if isFieldMission ~= nil then return isFieldMission end
+  local tmpl = game.get_current_mission_template and game.get_current_mission_template(0) or -1
+  -- Check if template name in mission_templates.txt is a field battle (lead_charge / quick_battle)
+  isFieldMission = false
+  if MOD_PATH ~= "" and tmpl >= 0 then
+    local f = io.open(MOD_PATH .. "/mission_templates.txt", "r")
+    if f then
+      local idx = -1
+      for line in f:lines() do
+        local name = line:match("^mst_([%w_]+)")
+        if name then
+          idx = idx + 1
+          if idx == tmpl then
+            isFieldMission = (name == "lead_charge" or name == "quick_battle_battle")
+            break
+          end
+        end
+      end
+      f:close()
+    end
+  end
+  return isFieldMission
+end
+
+local function updateFieldSteering(alive, pos, team, now)
+  if not CFG.steerEnabled or not checkFieldMission() then return end
+
+  -- 1. Release bots that arrived in melee range, expired, or died
+  for a, exp in pairs(steering) do
+    local t = pos[a] and game.agent_ai_get_look_target(0, a) or -1
+    local d = (t >= 0 and pos[t]) and math.sqrt((pos[a][1] - pos[t][1]) ^ 2 + (pos[a][2] - pos[t][2]) ^ 2) or 0
+    if not pos[a] or d <= CFG.steerMinDist or now >= exp then
+      if pos[a] and not nudging[a] and not dodges[a] then
+        game.agent_clear_scripted_mode(a)
+        game.agent_force_rethink(a)
+      end
+      steering[a] = nil
+    end
+  end
+
+  -- 2. Apply lateral line-spread & unstuck steering during approach (4.5m .. 35m)
+  for _, a in ipairs(alive) do
+    if game.agent_is_non_player(a) and not nudging[a] and not dodges[a] then
+      local t = game.agent_ai_get_look_target(0, a)
+      if t and t >= 0 and pos[t] and team[t] ~= team[a] then
+        local dx, dy = pos[t][1] - pos[a][1], pos[t][2] - pos[a][2]
+        local d = math.sqrt(dx * dx + dy * dy)
+
+        if d > CFG.steerMinDist and d < CFG.steerMaxDist then
+          -- Unit vector toward enemy + perpendicular right vector
+          local ux, uy = dx / d, dy / d
+          local rx, ry = uy, -ux
+
+          -- A. Friendly separation force (fans soldiers out side-by-side)
+          local sepX, sepY, neighbors = 0, 0, 0
+          for _, other in ipairs(alive) do
+            if other ~= a and team[other] == team[a] then
+              local adx, ady = pos[a][1] - pos[other][1], pos[a][2] - pos[other][2]
+              local ad = math.sqrt(adx * adx + ady * ady)
+              if ad > 0.05 and ad < CFG.allySepDist then
+                local weight = (CFG.allySepDist - ad) / CFG.allySepDist
+                sepX = sepX + (adx / ad) * weight
+                sepY = sepY + (ady / ad) * weight
+                neighbors = neighbors + 1
+              end
+            end
+          end
+
+          -- B. Unstuck feeler (checks if bot is snagging on a tree/rock while advancing)
+          game.agent_get_speed(1, a)
+          local spd = math.sqrt((game.preg[1].o.x) ^ 2 + (game.preg[1].o.y) ^ 2)
+          local sidestep = 0
+          if spd < CFG.unstuckSpeed then
+            stuckSide[a] = stuckSide[a] or ((a % 2 == 0) and 1 or -1)
+            sidestep = stuckSide[a] * 3.0 -- step 3m around obstacle
+          else
+            stuckSide[a] = nil
+          end
+
+          if neighbors > 0 or sidestep ~= 0 then
+            -- Waypoint 5m ahead toward target + lateral separation + obstacle sidestep
+            local wx = pos[a][1] + ux * 5.0 + sepX * 2.5 + rx * sidestep
+            local wy = pos[a][2] + uy * 5.0 + sepY * 2.5 + ry * sidestep
+            game.init_position(2)
+            game.preg[2].o.x = wx
+            game.preg[2].o.y = wy
+            game.agent_set_scripted_destination(a, 2, 1, 0)
+            steering[a] = now + 450
+          end
+        end
+      end
+    end
+  end
+end
+
 ---------------------------------------------------------------- UTILITY AI & GOAP PLANNER
 local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   local st = getGoap(a)
@@ -434,16 +550,18 @@ local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   end
   local uBreakTurtle = 0
   if targetDef ~= 0 and dist <= CFG.kickReach and now >= st.cdKick then
-    local tNorm = clamp01(turtleSec / 1.2)
-    uBreakTurtle = (0.35 + 0.65 * (tNorm * tNorm)) * (0.6 + 0.4 * sk)
+    local tNorm = clamp01(turtleSec / 0.8)
+    uBreakTurtle = (0.65 + 0.35 * (tNorm * tNorm)) * (0.7 + 0.3 * sk)
   end
+
   local uEvade = 0
   if now >= st.cdDodge and dist <= 2.4 then
     local outnum = clamp01((nearbyEnemies - 1) * 0.45)
     uEvade = clamp01((dmgTaken * dmgTaken) * 0.8 + outnum * 0.75)
   end
+
   local uBait = 0
-  if now >= st.cdFeint and dist >= 1.25 and dist <= 2.35 and game.agent_get_attack_action(0, target) == 0 then
+  if targetDef == 0 and now >= st.cdFeint and dist >= 1.25 and dist <= 2.35 and game.agent_get_attack_action(0, target) == 0 then
     uBait = 0.55 * sk
   end
   local uPress = 0.45
@@ -555,7 +673,7 @@ local function onFastTick()
             elseif stA and #stA.plan > 0 then
               local step = stA.plan[1]
               if step.act == "Kick" then
-                if atk == 0 and dist <= CFG.kickReach then
+                if (atk == 0 or atk == 1) and dist <= CFG.kickReach then
                   game.agent_set_attack_action(a, -2, 0)
                   game.agent_kick(a)
                 end
@@ -613,8 +731,14 @@ local function onTacticalTick()
       alive[#alive + 1] = a
     end
   end
-  if #alive == 0 then return true end
+
+  if #alive == 0 then
+    isFieldMission = nil
+    return true
+  end
+
   if not calibrated then autoCalibrateStats(alive) end
+  updateFieldSteering(alive, pos, team, now)
   local function dist(a, b)
     local dx, dy = pos[a][1] - pos[b][1], pos[a][2] - pos[b][2]
     return math.sqrt(dx * dx + dy * dy)
