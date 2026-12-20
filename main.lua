@@ -1,4 +1,4 @@
--- AI Enhancement: Utility AI + GOAP + Behavior Tree + Gang-Up Limiter + In-Game Config Menu
+-- AI Enhancement: Utility AI + GOAP + Behavior Tree + Gang-Up Limiter + O(N) Spatial Grid + Config Menu
 -- Portable drop-in build: requires only main.lua + msfiles/header_operations.py + header_triggers.py
 
 local CFG = {
@@ -6,8 +6,8 @@ local CFG = {
   fastTick        = 0.05, -- 20 Hz: BT reflexes (block, kick dodge, GOAP step execution)
   tacticalTick    = 0.20, -- 5 Hz: Gang-up limiter + Utility AI + GOAP replanning
 
-  -- 0. Elite threshold for Utility + GOAP
-  eliteMinSkill   = 0.55, -- Heroes/Lords + bots >= this skill get full Utility + GOAP brain
+  -- 0. Elite threshold for Utility + GOAP (Feints & Sidestep Dodges)
+  eliteMinSkill   = 0.55, -- Heroes/Lords + bots >= this skill get Feints & Sidestep Dodges
 
   -- 1. Gang-up limiter
   reach           = 3.5,
@@ -30,7 +30,7 @@ local CFG = {
   kickDodgeDist   = 1.65,
   kickDodgeMs     = 350,
 
-  -- 4. Utility AI & GOAP Offense (Kicks, Feints, Sidestep Dodges)
+  -- 4. Utility AI & GOAP Offense (Kicks for all tiers; Feints & Sidestep Dodges for elites)
   kickReach       = 1.65,
   kickLockMs      = 550,
   kickCooldownMs  = 2800,
@@ -239,24 +239,24 @@ local MENU_ITEMS = {
     setNum  = function(n) CFG.cap = math.max(1, math.min(10, math.floor(n))) end,
   },
   {
-    name    = "Elite GOAP/Feint Skill Cutoff",
+    name    = "Elite Feint/Dodge Skill Cutoff",
     numeric = true,
     get     = function() return math.floor(CFG.eliteMinSkill * 100 + 0.5) .. "%" end,
     step    = function(d) CFG.eliteMinSkill = clamp01(CFG.eliteMinSkill + d * 0.05) end,
     setNum  = function(n) CFG.eliteMinSkill = clamp01(n / 100) end,
   },
   {
-    name = "Bot Kicks",
+    name = "Bot Kicks (All Tiers)",
     get  = function() return (CFG.kickCooldownMs < 90000) and "ON" or "OFF" end,
     step = function() CFG.kickCooldownMs = (CFG.kickCooldownMs < 90000) and 999999 or 2800 end,
   },
   {
-    name = "Bot Feints",
+    name = "Bot Feints (Elites)",
     get  = function() return (CFG.feintCooldownMs < 90000) and "ON" or "OFF" end,
     step = function() CFG.feintCooldownMs = (CFG.feintCooldownMs < 90000) and 999999 or 2200 end,
   },
   {
-    name = "Bot Sidestep Dodges",
+    name = "Bot Sidestep Dodges (Elites)",
     get  = function() return (CFG.sideDodgeCdMs < 90000) and "ON" or "OFF" end,
     step = function() CFG.sideDodgeCdMs = (CFG.sideDodgeCdMs < 90000) and 999999 or 2600 end,
   },
@@ -301,11 +301,8 @@ local function pollConfigMenu()
     end
     return
   end
-
   if not menuOpen then return end
-
   local item = MENU_ITEMS[menuIdx]
-
   if item.numeric then
     for scan, digit in pairs(DIGIT_KEYS) do
       if game.key_clicked(scan) and #typeBuf < 3 then
@@ -367,7 +364,7 @@ local function autoCalibrateStats(aliveAgents)
   calibrated            = true
   log_rgl(string.format("[AI-ENH] Auto-calibrated stats for mod -> profRef=%d, levelRef=%d", CFG.profRef, CFG.levelRef))
 end
----------------------------------------------------------------- HELPERS & STATS
+---------------------------------------------------------------- HELPERS & O(N) SPATIAL GRID
 local function lerp(pair, s) return pair[1] + (pair[2] - pair[1]) * s end
 local function mirrorLR(d)
   if d == 1 then return 2 elseif d == 2 then return 1 end
@@ -383,6 +380,43 @@ local function otherDir(d)
     end
   end
   return d
+end
+local CELL_SIZE = 10.0
+local function buildSpatialGrid(alive, pos)
+  local grid = {}
+  for _, a in ipairs(alive) do
+    local cx = math.floor(pos[a][1] / CELL_SIZE)
+    local cy = math.floor(pos[a][2] / CELL_SIZE)
+    local row = grid[cx]
+    if not row then
+      row = {}
+      grid[cx] = row
+    end
+    local cell = row[cy]
+    if not cell then
+      cell = {}
+      row[cy] = cell
+    end
+    cell[#cell + 1] = a
+  end
+  return grid
+end
+local function forEachNearby(grid, x, y, fn)
+  local cx = math.floor(x / CELL_SIZE)
+  local cy = math.floor(y / CELL_SIZE)
+  for ix = cx - 1, cx + 1 do
+    local row = grid[ix]
+    if row then
+      for iy = cy - 1, cy + 1 do
+        local cell = row[iy]
+        if cell then
+          for i = 1, #cell do
+            fn(cell[i])
+          end
+        end
+      end
+    end
+  end
 end
 local function getSkill(agent)
   local troop = game.agent_get_troop_id(0, agent)
@@ -433,19 +467,15 @@ local function getGoap(a)
   end
   return st
 end
-
----------------------------------------------------------------- OPEN-FIELD STEERING (ANTI-CONGA & UNSTUCK)
+---------------------------------------------------------------- OPEN-FIELD STEERING (O(N) SPATIAL GRID)
 local steering       = {} -- [agent] = expire_ms
 local stuckSide      = {} -- [agent] = 1 (right) or -1 (left)
-
--- Only allow open-field steering on outdoor field battles (skip sieges/towns/arenas)
-local isFieldMission = nil
-local function checkFieldMission()
-  if isFieldMission ~= nil then return isFieldMission end
-  local tmpl = game.get_current_mission_template and game.get_current_mission_template(0) or -1
-  -- Check if template name in mission_templates.txt is a field battle (lead_charge / quick_battle)
-  isFieldMission = false
-  if MOD_PATH ~= "" and tmpl >= 0 then
+local fieldTmplCache = {}
+local function checkFieldMission(tmpl)
+  if not tmpl or tmpl < 0 then return false end
+  if fieldTmplCache[tmpl] ~= nil then return fieldTmplCache[tmpl] end
+  local isField = false
+  if MOD_PATH ~= "" then
     local f = io.open(MOD_PATH .. "/mission_templates.txt", "r")
     if f then
       local idx = -1
@@ -454,7 +484,7 @@ local function checkFieldMission()
         if name then
           idx = idx + 1
           if idx == tmpl then
-            isFieldMission = (name == "lead_charge" or name == "quick_battle_battle")
+            isField = (name == "lead_charge" or name == "quick_battle_battle")
             break
           end
         end
@@ -462,12 +492,11 @@ local function checkFieldMission()
       f:close()
     end
   end
-  return isFieldMission
+  fieldTmplCache[tmpl] = isField
+  return isField
 end
-
-local function updateFieldSteering(alive, pos, team, now)
-  if not CFG.steerEnabled or not checkFieldMission() then return end
-
+local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
+  if not CFG.steerEnabled or not checkFieldMission(tmpl) then return end
   -- 1. Release bots that arrived in melee range, expired, or died
   for a, exp in pairs(steering) do
     local t = pos[a] and game.agent_ai_get_look_target(0, a) or -1
@@ -480,25 +509,22 @@ local function updateFieldSteering(alive, pos, team, now)
       steering[a] = nil
     end
   end
-
   -- 2. Apply lateral line-spread & unstuck steering during approach (4.5m .. 35m)
   for _, a in ipairs(alive) do
     if game.agent_is_non_player(a) and not nudging[a] and not dodges[a] then
       local t = game.agent_ai_get_look_target(0, a)
       if t and t >= 0 and pos[t] and team[t] ~= team[a] then
-        local dx, dy = pos[t][1] - pos[a][1], pos[t][2] - pos[a][2]
+        local ax, ay = pos[a][1], pos[a][2]
+        local dx, dy = pos[t][1] - ax, pos[t][2] - ay
         local d = math.sqrt(dx * dx + dy * dy)
-
         if d > CFG.steerMinDist and d < CFG.steerMaxDist then
-          -- Unit vector toward enemy + perpendicular right vector
           local ux, uy = dx / d, dy / d
           local rx, ry = uy, -ux
-
-          -- A. Friendly separation force (fans soldiers out side-by-side)
+          -- A. Friendly separation force via O(1) spatial grid lookup
           local sepX, sepY, neighbors = 0, 0, 0
-          for _, other in ipairs(alive) do
+          forEachNearby(grid, ax, ay, function(other)
             if other ~= a and team[other] == team[a] then
-              local adx, ady = pos[a][1] - pos[other][1], pos[a][2] - pos[other][2]
+              local adx, ady = ax - pos[other][1], ay - pos[other][2]
               local ad = math.sqrt(adx * adx + ady * ady)
               if ad > 0.05 and ad < CFG.allySepDist then
                 local weight = (CFG.allySepDist - ad) / CFG.allySepDist
@@ -507,23 +533,20 @@ local function updateFieldSteering(alive, pos, team, now)
                 neighbors = neighbors + 1
               end
             end
-          end
-
+          end)
           -- B. Unstuck feeler (checks if bot is snagging on a tree/rock while advancing)
           game.agent_get_speed(1, a)
           local spd = math.sqrt((game.preg[1].o.x) ^ 2 + (game.preg[1].o.y) ^ 2)
           local sidestep = 0
           if spd < CFG.unstuckSpeed then
             stuckSide[a] = stuckSide[a] or ((a % 2 == 0) and 1 or -1)
-            sidestep = stuckSide[a] * 3.0 -- step 3m around obstacle
+            sidestep = stuckSide[a] * 3.0
           else
             stuckSide[a] = nil
           end
-
           if neighbors > 0 or sidestep ~= 0 then
-            -- Waypoint 5m ahead toward target + lateral separation + obstacle sidestep
-            local wx = pos[a][1] + ux * 5.0 + sepX * 2.5 + rx * sidestep
-            local wy = pos[a][2] + uy * 5.0 + sepY * 2.5 + ry * sidestep
+            local wx = ax + ux * 5.0 + sepX * 2.5 + rx * sidestep
+            local wy = ay + uy * 5.0 + sepY * 2.5 + ry * sidestep
             game.init_position(2)
             game.preg[2].o.x = wx
             game.preg[2].o.y = wy
@@ -535,12 +558,12 @@ local function updateFieldSteering(alive, pos, team, now)
     end
   end
 end
-
 ---------------------------------------------------------------- UTILITY AI & GOAP PLANNER
 local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   local st = getGoap(a)
   if #st.plan > 0 then return end
-  local sk = getSkill(a)
+  local sk, isHero = getSkill(a)
+  local isElite = isHero or (sk >= CFG.eliteMinSkill)
   local hp = (game.store_agent_hit_points(0, a, 0) or 100) / 100.0
   local dmgTaken = clamp01(1.0 - hp)
   local targetDef = game.agent_get_defend_action(0, target)
@@ -548,20 +571,20 @@ local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   if targetDef ~= 0 and blockStart[target] then
     turtleSec = (now - blockStart[target]) / 1000.0
   end
+  -- Available to ALL tiers: kick blocking opponents
   local uBreakTurtle = 0
   if targetDef ~= 0 and dist <= CFG.kickReach and now >= st.cdKick then
     local tNorm = clamp01(turtleSec / 0.8)
-    uBreakTurtle = (0.65 + 0.35 * (tNorm * tNorm)) * (0.7 + 0.3 * sk)
+    uBreakTurtle = (0.65 + 0.35 * (tNorm * tNorm)) * (0.55 + 0.45 * sk)
   end
-
+  -- Elite-only: tactical sidestep dodge & feints
   local uEvade = 0
-  if now >= st.cdDodge and dist <= 2.4 then
+  if isElite and now >= st.cdDodge and dist <= 2.4 then
     local outnum = clamp01((nearbyEnemies - 1) * 0.45)
     uEvade = clamp01((dmgTaken * dmgTaken) * 0.8 + outnum * 0.75)
   end
-
   local uBait = 0
-  if targetDef == 0 and now >= st.cdFeint and dist >= 1.25 and dist <= 2.35 and game.agent_get_attack_action(0, target) == 0 then
+  if isElite and targetDef == 0 and now >= st.cdFeint and dist >= 1.25 and dist <= 2.35 and game.agent_get_attack_action(0, target) == 0 then
     uBait = 0.55 * sk
   end
   local uPress = 0.45
@@ -673,7 +696,8 @@ local function onFastTick()
             elseif stA and #stA.plan > 0 then
               local step = stA.plan[1]
               if step.act == "Kick" then
-                if (atk == 0 or atk == 1) and dist <= CFG.kickReach then
+                if dist <= CFG.kickReach and atk ~= 2 and atk ~= 3 then
+                  game.agent_set_defend_action(a, -2, 0)
                   game.agent_set_attack_action(a, -2, 0)
                   game.agent_kick(a)
                 end
@@ -718,8 +742,8 @@ local function onFastTick()
   end
   return true
 end
----------------------------------------------------------------- TACTICAL TICK (0.20s): CROWD + UTILITY/GOAP
-local function onTacticalTick()
+---------------------------------------------------------------- TACTICAL TICK (0.20s): O(N) CROWD + STEER + GOAP
+local function onTacticalTick(tmpl)
   local now = getTime()
   local pos, team, alive = {}, {}, {}
   for a in game.agentsIt() do
@@ -731,14 +755,11 @@ local function onTacticalTick()
       alive[#alive + 1] = a
     end
   end
-
-  if #alive == 0 then
-    isFieldMission = nil
-    return true
-  end
-
+  if #alive == 0 then return true end
   if not calibrated then autoCalibrateStats(alive) end
-  updateFieldSteering(alive, pos, team, now)
+  -- Build O(N) 10m x 10m spatial hash grid once per tick
+  local grid = buildSpatialGrid(alive, pos)
+  updateFieldSteering(tmpl, alive, pos, team, grid, now)
   local function dist(a, b)
     local dx, dy = pos[a][1] - pos[b][1], pos[a][2] - pos[b][2]
     return math.sqrt(dx * dx + dy * dy)
@@ -769,6 +790,7 @@ local function onTacticalTick()
       game.agent_set_scripted_destination(a, 2, 1, 0)
     end
   end
+  -- Gang-up target reassignment via O(1) spatial grid lookup
   for t, list in pairs(attackersOn) do
     if #list > CFG.cap then
       table.sort(list, function(x, y) return x.d > y.d end)
@@ -776,7 +798,7 @@ local function onTacticalTick()
         local a = list[i].a
         if not nudging[a] and not dodges[a] and game.agent_is_non_player(a) and game.agent_get_attack_action(0, a) == 0 then
           local bestTarget, bestDist = nil, CFG.searchDist
-          for _, candidate in ipairs(alive) do
+          forEachNearby(grid, pos[a][1], pos[a][2], function(candidate)
             if team[candidate] ~= team[a] and candidate ~= t then
               local count = attackersOn[candidate] and #attackersOn[candidate] or 0
               if count < CFG.cap then
@@ -786,7 +808,7 @@ local function onTacticalTick()
                 end
               end
             end
-          end
+          end)
           if bestTarget then
             game.agent_get_position(2, bestTarget)
             game.agent_set_scripted_destination(a, 2, 1, 0)
@@ -798,17 +820,15 @@ local function onTacticalTick()
       end
     end
   end
+  -- All tiers evaluate kicks; elites additionally evaluate feints & sidestep dodges
   if isAgentInFormationMode() then
     for _, a in ipairs(alive) do
       if game.agent_is_non_player(a) and not nudging[a] and not dodges[a] then
-        local sk, isHero = getSkill(a)
-        if isHero or sk >= CFG.eliteMinSkill then
-          local t = game.agent_ai_get_look_target(0, a)
-          if t and t >= 0 and pos[t] and team[t] ~= team[a] then
-            local d = dist(a, t)
-            if d <= 2.6 then
-              evaluateUtilityAndPlan(a, t, d, enemiesNear[a] or 1, now)
-            end
+        local t = game.agent_ai_get_look_target(0, a)
+        if t and t >= 0 and pos[t] and team[t] ~= team[a] then
+          local d = dist(a, t)
+          if d <= 2.6 then
+            evaluateUtilityAndPlan(a, t, d, enemiesNear[a] or 1, now)
           end
         end
       end
@@ -819,6 +839,6 @@ end
 ---------------------------------------------------------------- REGISTER TRIGGERS
 for i = 0, game.getNumTemplates() - 1 do
   game.addTrigger(i, CFG.fastTick, 0, 0, onFastTick)
-  game.addTrigger(i, CFG.tacticalTick, 0, 0, onTacticalTick)
+  game.addTrigger(i, CFG.tacticalTick, 0, 0, function() return onTacticalTick(i) end)
 end
 game.display_message("AI Enhancement: Active (Press Page Down in battle for Config)")
