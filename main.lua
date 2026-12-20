@@ -44,17 +44,9 @@ local CFG = {
 math.randomseed(math.floor(getTime()))
 
 ---------------------------------------------------------------- UNIVERSAL AUTO-DETECT MOD DATA
--- 1. Get active module folder name directly from WSE2 engine (sreg[0])
-local MOD_NAME = ""
-local ok, res = pcall(function()
-  game.get_module_name(0)
-  return game.sreg[0]
-end)
-if ok and type(res) == "string" and res ~= "" then
-  MOD_NAME = res
-end
-
-local MOD_PATH = (MOD_NAME ~= "") and ("Modules/" .. MOD_NAME) or ""
+-- 1. Get active module path directly from Lua's own script file path
+local src = debug.getinfo(1, "S").source or ""
+local MOD_PATH = src:match("^@?(.-)[/\\]lua[/\\][^/\\]+$") or ""
 log_rgl("[AI-ENH] Active module path: " .. (MOD_PATH ~= "" and MOD_PATH or "UNKNOWN"))
 
 -- 2. Auto-detect kick animation IDs from the active mod's actions.txt
