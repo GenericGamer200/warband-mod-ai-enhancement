@@ -1,4 +1,4 @@
--- AI Enhancement: Utility AI + GOAP + Behavior Tree + Gang-Up Limiter + Universal Auto-Detection
+-- AI Enhancement: Utility AI + GOAP + Behavior Tree + Gang-Up Limiter + In-Game Config Menu
 -- Portable drop-in build: requires only main.lua + msfiles/header_operations.py + header_triggers.py
 
 local CFG = {
@@ -20,13 +20,13 @@ local CFG = {
   levelRef        = 40,
   profWeight      = 0.75,
 
-  -- 3. Behavior Tree Defense (Block & Kick Avoidance)
+  -- 3. Behavior Tree Defense (block scaling + Kick Avoidance)
   blockReach      = 2.6,
-  blockMs         = 500,
-  reactChance     = { 0.55, 1.00 },
-  reactMs         = { 550, 140 },
-  dirAccuracy     = { 0.45, 0.97 },
-  jitter          = 0.20,
+  blockMs         = 400,
+  reactChance     = { 0.72, 0.94 },
+  reactMs         = { 320, 120 },
+  dirAccuracy     = { 0.96, 0.98 },
+  jitter          = 0.15,
   kickDodgeDist   = 1.65,
   kickDodgeMs     = 350,
 
@@ -43,13 +43,48 @@ local CFG = {
 
 math.randomseed(math.floor(getTime()))
 
+local function clamp01(x)
+  if x < 0 then return 0 elseif x > 1 then return 1 end
+  return x
+end
+
 ---------------------------------------------------------------- UNIVERSAL AUTO-DETECT MOD DATA
 -- 1. Get active module path directly from Lua's own script file path
 local src = debug.getinfo(1, "S").source or ""
 local MOD_PATH = src:match("^@?(.-)[/\\]lua[/\\][^/\\]+$") or ""
 log_rgl("[AI-ENH] Active module path: " .. (MOD_PATH ~= "" and MOD_PATH or "UNKNOWN"))
 
--- 2. Auto-detect kick animation IDs from the active mod's actions.txt
+-- 2. Load saved player config if present
+local USER_CFG_PATH = (MOD_PATH ~= "") and (MOD_PATH .. "/lua/ai_user_cfg.lua") or ""
+if USER_CFG_PATH ~= "" then
+  local loader = loadfile(USER_CFG_PATH)
+  if loader then
+    local ok, saved = pcall(loader)
+    if ok and type(saved) == "table" then
+      for k, v in pairs(saved) do
+        if CFG[k] ~= nil then CFG[k] = v end
+      end
+      log_rgl("[AI-ENH] Loaded saved player config from " .. USER_CFG_PATH)
+    end
+  end
+end
+
+local function saveUserConfig()
+  if USER_CFG_PATH == "" then return end
+  local f = io.open(USER_CFG_PATH, "w")
+  if not f then return end
+  f:write("return {\n")
+  f:write(string.format("  reactChance = { %.2f, %.2f },\n", CFG.reactChance[1], CFG.reactChance[2]))
+  f:write(string.format("  cap = %d,\n", CFG.cap))
+  f:write(string.format("  eliteMinSkill = %.2f,\n", CFG.eliteMinSkill))
+  f:write(string.format("  kickCooldownMs = %d,\n", CFG.kickCooldownMs))
+  f:write(string.format("  feintCooldownMs = %d,\n", CFG.feintCooldownMs))
+  f:write(string.format("  sideDodgeCdMs = %d,\n", CFG.sideDodgeCdMs))
+  f:write("}\n")
+  f:close()
+end
+
+-- 3. Auto-detect kick animation IDs from the active mod's actions.txt
 local KICK_ANIMS = {}
 if MOD_PATH ~= "" then
   local f = io.open(MOD_PATH .. "/actions.txt", "r")
@@ -69,7 +104,7 @@ if MOD_PATH ~= "" then
   end
 end
 
--- 3. Universal PBOD / FormAI global variable detector & logger
+-- 4. Universal PBOD / FormAI global variable detector & logger
 local hasFormAIMod  = false
 local hasPBOD       = false
 local hasFormations = false
@@ -111,7 +146,6 @@ if not formVarIdx and #fallbackVars > 0 then
   formVarName = fallbackVars[1].name
 end
 
--- Log summary of FormAI / PBOD framework detection
 if hasFormAIMod then
   local kind = (hasFormations and hasPBOD) and "FormAI + PBOD"
       or (hasPBOD and "PBOD only" or "FormAI only")
@@ -121,7 +155,6 @@ else
   log_rgl("[AI-ENH] Framework summary: Vanilla/Non-FormAI mod -> Utility + GOAP always enabled")
 end
 
--- Track & log whenever formation mode toggles between Enabled and Disabled
 local lastFormState = nil
 local function isAgentInFormationMode()
   local enabled = true
@@ -138,51 +171,168 @@ local function isAgentInFormationMode()
   return enabled
 end
 
--- Track & log enemy AI bot formations strictly when state changes
-local FORM_NAMES = {
-  [0] = "None/Loose",
-  [1] = "Ranks",
-  [2] = "Shieldwall",
-  [3] = "Wedge",
-  [4] = "Square",
-  [5] = "Off",
+---------------------------------------------------------------- IN-GAME CONFIG MENU (PAGE DOWN)
+local KEY_PGDN   = 0xD1
+local KEY_UP     = 0xC8
+local KEY_DOWN   = 0xD0
+local KEY_LEFT   = 0xCB
+local KEY_RIGHT  = 0xCD
+local KEY_BACK   = 0x0E
+local KEY_ENTER  = 0x1C
+local KEY_NUMENT = 0x9C
+
+local DIGIT_KEYS = {
+  [0x02] = "1",
+  [0x03] = "2",
+  [0x04] = "3",
+  [0x05] = "4",
+  [0x06] = "5",
+  [0x07] = "6",
+  [0x08] = "7",
+  [0x09] = "8",
+  [0x0A] = "9",
+  [0x0B] = "0",
+  [0x4F] = "1",
+  [0x50] = "2",
+  [0x51] = "3",
+  [0x4B] = "4",
+  [0x4C] = "5",
+  [0x4D] = "6",
+  [0x47] = "7",
+  [0x48] = "8",
+  [0x49] = "9",
+  [0x52] = "0",
 }
-local lastEnemyState = {} -- ["team_div"] = "formId_stance"
 
-local function logBotFormations(aliveAgents)
-  local enemyDivs = {}
-  local playerAgent = game.get_player_agent_no(0) or -1
-  local playerTeam = (playerAgent >= 0) and game.agent_get_team(0, playerAgent) or 0
+local menuOpen   = false
+local menuIdx    = 1
+local typeBuf    = ""
 
-  for _, a in ipairs(aliveAgents) do
-    local team = game.agent_get_team(0, a)
-    local div  = game.agent_get_division(0, a)
-    if team >= 0 and team ~= playerTeam and div >= 0 and div <= 8 then
-      local key = team .. "_" .. div
-      enemyDivs[key] = enemyDivs[key] or { team = team, div = div, count = 0 }
-      enemyDivs[key].count = enemyDivs[key].count + 1
+local MENU_ITEMS = {
+  {
+    name    = "Low-Tier Block Rate",
+    numeric = true,
+    get     = function() return math.floor(CFG.reactChance[1] * 100 + 0.5) .. "%" end,
+    step    = function(d) CFG.reactChance[1] = clamp01(CFG.reactChance[1] + d * 0.05) end,
+    setNum  = function(n) CFG.reactChance[1] = clamp01(n / 100) end,
+  },
+  {
+    name    = "Elite/Lord Block Rate",
+    numeric = true,
+    get     = function() return math.floor(CFG.reactChance[2] * 100 + 0.5) .. "%" end,
+    step    = function(d) CFG.reactChance[2] = clamp01(CFG.reactChance[2] + d * 0.05) end,
+    setNum  = function(n) CFG.reactChance[2] = clamp01(n / 100) end,
+  },
+  {
+    name    = "Max Attackers Per Target (Gang-Up Cap)",
+    numeric = true,
+    get     = function() return tostring(CFG.cap) end,
+    step    = function(d) CFG.cap = math.max(1, math.min(10, CFG.cap + d)) end,
+    setNum  = function(n) CFG.cap = math.max(1, math.min(10, math.floor(n))) end,
+  },
+  {
+    name    = "Elite GOAP/Feint Skill Cutoff",
+    numeric = true,
+    get     = function() return math.floor(CFG.eliteMinSkill * 100 + 0.5) .. "%" end,
+    step    = function(d) CFG.eliteMinSkill = clamp01(CFG.eliteMinSkill + d * 0.05) end,
+    setNum  = function(n) CFG.eliteMinSkill = clamp01(n / 100) end,
+  },
+  {
+    name = "Bot Kicks",
+    get  = function() return (CFG.kickCooldownMs < 90000) and "ON" or "OFF" end,
+    step = function() CFG.kickCooldownMs = (CFG.kickCooldownMs < 90000) and 999999 or 2800 end,
+  },
+  {
+    name = "Bot Feints",
+    get  = function() return (CFG.feintCooldownMs < 90000) and "ON" or "OFF" end,
+    step = function() CFG.feintCooldownMs = (CFG.feintCooldownMs < 90000) and 999999 or 2200 end,
+  },
+  {
+    name = "Bot Sidestep Dodges",
+    get  = function() return (CFG.sideDodgeCdMs < 90000) and "ON" or "OFF" end,
+    step = function() CFG.sideDodgeCdMs = (CFG.sideDodgeCdMs < 90000) and 999999 or 2600 end,
+  },
+}
+
+local function commitTypedValue()
+  if typeBuf ~= "" then
+    local val = tonumber(typeBuf)
+    local item = MENU_ITEMS[menuIdx]
+    if val and item.setNum then
+      item.setNum(val)
     end
-  end
-
-  for key, info in pairs(enemyDivs) do
-    local fSlot  = game.team_get_slot(0, info.team, 10 + info.div) or 0
-    local ord    = game.team_get_movement_order(0, info.team, info.div) or 0
-    local stance = (ord == 0) and "Charge" or "Formation/Hold"
-    local sig    = tostring(fSlot) .. "_" .. stance
-
-    if lastEnemyState[key] ~= sig then
-      lastEnemyState[key] = sig
-      local fName = FORM_NAMES[fSlot] or ("Slot10+=" .. tostring(fSlot))
-      log_rgl(string.format("[AI-ENH] Enemy AI State Change -> Team %d Div %d (%d troops): Formation=[%s] | Stance=[%s]",
-        info.team, info.div, info.count, fName, stance))
-    end
+    typeBuf = ""
   end
 end
 
+local function renderMenu()
+  game.display_message("=== AI ENHANCEMENT CONFIG (Up/Down: Select | Left/Right or 0-9 + Enter: Edit | PgDn: Save) ===",
+    0xFFDD55)
+  for i, item in ipairs(MENU_ITEMS) do
+    local prefix = (i == menuIdx) and ">> " or "    "
+    local color  = (i == menuIdx) and 0x55FF55 or 0xCCCCCC
+    local valStr = (i == menuIdx and typeBuf ~= "") and ("Typing: " .. typeBuf .. "_") or item.get()
+    game.display_message(string.format("%s%s: [%s]", prefix, item.name, valStr), color)
+  end
+end
+
+local function pollConfigMenu()
+  if game.key_clicked(KEY_PGDN) then
+    commitTypedValue()
+    menuOpen = not menuOpen
+    if menuOpen then
+      renderMenu()
+    else
+      saveUserConfig()
+      game.display_message("[AI Enhancement] Settings saved to ai_user_cfg.lua!", 0x55FF55)
+    end
+    return
+  end
+
+  if not menuOpen then return end
+
+  local item = MENU_ITEMS[menuIdx]
+
+  if item.numeric then
+    for scan, digit in pairs(DIGIT_KEYS) do
+      if game.key_clicked(scan) and #typeBuf < 3 then
+        typeBuf = typeBuf .. digit
+        renderMenu()
+        return
+      end
+    end
+    if typeBuf ~= "" and game.key_clicked(KEY_BACK) then
+      typeBuf = typeBuf:sub(1, -2)
+      renderMenu()
+      return
+    end
+    if typeBuf ~= "" and (game.key_clicked(KEY_ENTER) or game.key_clicked(KEY_NUMENT)) then
+      commitTypedValue()
+      renderMenu()
+      return
+    end
+  end
+  if game.key_clicked(KEY_UP) then
+    commitTypedValue()
+    menuIdx = (menuIdx <= 1) and #MENU_ITEMS or (menuIdx - 1)
+    renderMenu()
+  elseif game.key_clicked(KEY_DOWN) then
+    commitTypedValue()
+    menuIdx = (menuIdx >= #MENU_ITEMS) and 1 or (menuIdx + 1)
+    renderMenu()
+  elseif game.key_clicked(KEY_LEFT) then
+    typeBuf = ""
+    item.step(-1)
+    renderMenu()
+  elseif game.key_clicked(KEY_RIGHT) then
+    typeBuf = ""
+    item.step(1)
+    renderMenu()
+  end
+end
 ---------------------------------------------------------------- DYNAMIC STAT AUTO-CALIBRATOR
 local calibrated = false
 local skillCache, heroCache = {}, {}
-
 local function autoCalibrateStats(aliveAgents)
   if calibrated or #aliveAgents < 4 then return end
   local maxProf, maxLvl = 180, 35
@@ -204,19 +354,12 @@ local function autoCalibrateStats(aliveAgents)
   calibrated            = true
   log_rgl(string.format("[AI-ENH] Auto-calibrated stats for mod -> profRef=%d, levelRef=%d", CFG.profRef, CFG.levelRef))
 end
-
 ---------------------------------------------------------------- HELPERS & STATS
 local function lerp(pair, s) return pair[1] + (pair[2] - pair[1]) * s end
-local function clamp01(x)
-  if x < 0 then return 0 elseif x > 1 then return 1 end
-  return x
-end
-
 local function mirrorLR(d)
   if d == 1 then return 2 elseif d == 2 then return 1 end
   return d
 end
-
 local function otherDir(d)
   local r = math.random(0, 2)
   local c = 0
@@ -228,7 +371,6 @@ local function otherDir(d)
   end
   return d
 end
-
 local function getSkill(agent)
   local troop = game.agent_get_troop_id(0, agent)
   local s = skillCache[troop]
@@ -248,12 +390,10 @@ local function getSkill(agent)
   heroCache[troop] = isHero
   return s, isHero
 end
-
 local function isKicking(agent)
   local anim0 = game.agent_get_animation(0, agent, 0)
   return (anim0 and KICK_ANIMS[anim0]) or false
 end
-
 local function getDist(a, b)
   game.agent_get_position(1, a)
   game.agent_get_position(2, b)
@@ -262,19 +402,16 @@ local function getDist(a, b)
   local dy = p2.y - p1.y
   return math.sqrt(dx * dx + dy * dy)
 end
-
 local function isFootBot(a)
   return game.agent_is_human(a) and game.agent_is_alive(a)
       and game.agent_is_non_player(a) and (game.agent_get_horse(0, a) or -1) < 0
 end
-
 ---------------------------------------------------------------- STATE TABLES
 local nudging    = {}
 local dodges     = {}
 local pendingBlk = {}
 local blockStart = {}
 local goapState  = {}
-
 local function getGoap(a)
   local st = goapState[a]
   if not st then
@@ -283,12 +420,10 @@ local function getGoap(a)
   end
   return st
 end
-
 ---------------------------------------------------------------- UTILITY AI & GOAP PLANNER
 local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   local st = getGoap(a)
   if #st.plan > 0 then return end
-
   local sk = getSkill(a)
   local hp = (game.store_agent_hit_points(0, a, 0) or 100) / 100.0
   local dmgTaken = clamp01(1.0 - hp)
@@ -344,6 +479,7 @@ end
 ---------------------------------------------------------------- BEHAVIOR TREE (FAST TICK 0.05s)
 local function onFastTick()
   local now = getTime()
+  pollConfigMenu()
   for a, expire in pairs(dodges) do
     if not game.agent_is_alive(a) or now >= expire then
       if game.agent_is_alive(a) and not nudging[a] then
@@ -477,12 +613,8 @@ local function onTacticalTick()
       alive[#alive + 1] = a
     end
   end
-  if #alive == 0 then
-    lastEnemyState = {} -- reset state tracker outside battle
-    return true
-  end
+  if #alive == 0 then return true end
   if not calibrated then autoCalibrateStats(alive) end
-  logBotFormations(alive)
   local function dist(a, b)
     local dx, dy = pos[a][1] - pos[b][1], pos[a][2] - pos[b][2]
     return math.sqrt(dx * dx + dy * dy)
@@ -565,4 +697,4 @@ for i = 0, game.getNumTemplates() - 1 do
   game.addTrigger(i, CFG.fastTick, 0, 0, onFastTick)
   game.addTrigger(i, CFG.tacticalTick, 0, 0, onTacticalTick)
 end
-game.display_message("AI Enhancement: Universal Auto PBOD/FormAI + Utility + GOAP + BT Active")
+game.display_message("AI Enhancement: Active (Press Page Down in battle for Config)")
