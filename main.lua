@@ -1,7 +1,7 @@
 -- AI Enhancement: Utility AI + Action Sequences + Behavior Tree + Gang-Up Limiter
 --                 + O(N) Spatial Grid + Anti-Standoff Watchdog + Modern Native Popup GUI
 -- Portable drop-in build for WSE2 (recommended: latest WSE2 with agent_kick support)
--- Fixed: robust module path resolution + reliable PgDn edge detection / debounce
+-- Fixed: aggressive absolute path resolution for (x86) Steam installs + reliable PgDn debounce
 
 local CFG = {
   -- Trigger intervals
@@ -40,7 +40,7 @@ local CFG = {
   kickLockMs      = 550,
   kickCooldownMs  = 2800,
   feintHoldMs     = 190,
-  feintCooldownMs = 2200,
+  feintCooldownMs  = 2200,
   sideDodgeDist   = 130,
   sideDodgeMs     = 350,
   sideDodgeCdMs   = 2600,
@@ -68,11 +68,12 @@ local function clamp01(x)
 end
 
 ---------------------------------------------------------------- UNIVERSAL AUTO-DETECT MOD DATA
--- Robust path resolution (handles relative, absolute, and common Steam install layouts)
+-- Aggressive path resolution prioritising the real Steam (x86) location
 local src = debug.getinfo(1, "S").source or ""
 src = src:gsub("^@", ""):gsub("\\", "/")
 
 local MOD_PATH = ""
+local MOD_NAME = ""
 local patterns = {
   "^(.-)/lua/[^/]+$",          -- .../ModuleName/lua/main.lua
   "^(.-)/Lua/[^/]+$",
@@ -81,12 +82,16 @@ local patterns = {
 for _, pat in ipairs(patterns) do
   local m = src:match(pat)
   if m and m ~= "" then
-    MOD_PATH = m
+    MOD_PATH = m:gsub("/+$", "")
     break
   end
 end
-MOD_PATH = MOD_PATH:gsub("/+$", "")
-local RESOLVED_MOD_PATH = MOD_PATH
+
+-- Extract just the final folder name (e.g. "AI Enhancement")
+MOD_NAME = MOD_PATH:match("([^/]+)$") or MOD_PATH
+if MOD_NAME == "" then MOD_NAME = "AI Enhancement" end
+
+local RESOLVED_MOD_PATH = ""
 
 local function getCandidatePaths(relPath)
   local list, seen = {}, {}
@@ -97,35 +102,54 @@ local function getCandidatePaths(relPath)
     end
   end
 
+  -- 1. Already resolved absolute path (highest priority after first success)
   if RESOLVED_MOD_PATH ~= "" then
     add(RESOLVED_MOD_PATH .. "/" .. relPath)
     add((RESOLVED_MOD_PATH .. "/" .. relPath):gsub("/", "\\"))
   end
 
-  local bases = {
-    MOD_PATH,
-    "./" .. MOD_PATH,
-    "../" .. MOD_PATH,
-    "Modules/" .. (MOD_PATH:match("([^/]+)$") or MOD_PATH),
-    "C:/Program Files (x86)/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
-    "C:/Program Files/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
+  -- 2. Known absolute Steam locations (x86 first — most common on modern Windows)
+  local absBases = {
+    "C:/Program Files (x86)/Steam/steamapps/common/MountBlade Warband/Modules/" .. MOD_NAME,
+    "C:/Program Files/Steam/steamapps/common/MountBlade Warband/Modules/" .. MOD_NAME,
+    "D:/Steam/steamapps/common/MountBlade Warband/Modules/" .. MOD_NAME,
+    "D:/SteamLibrary/steamapps/common/MountBlade Warband/Modules/" .. MOD_NAME,
+    "E:/Steam/steamapps/common/MountBlade Warband/Modules/" .. MOD_NAME,
+    "E:/SteamLibrary/steamapps/common/MountBlade Warband/Modules/" .. MOD_NAME,
   }
-  for _, b in ipairs(bases) do
+  for _, b in ipairs(absBases) do
+    add(b .. "/" .. relPath)
+    add((b .. "/" .. relPath):gsub("/", "\\"))
+  end
+
+  -- 3. Relative / working-directory candidates
+  local relBases = {
+    MOD_PATH,
+    "Modules/" .. MOD_NAME,
+    "./Modules/" .. MOD_NAME,
+    "../Modules/" .. MOD_NAME,
+  }
+  for _, b in ipairs(relBases) do
     if b and b ~= "" then
       add(b .. "/" .. relPath)
       add((b .. "/" .. relPath):gsub("/", "\\"))
     end
   end
+
   return list
 end
 
 local function openModFile(relPath, mode)
   mode = mode or "r"
   local lastErr = "no path"
+  local lastTried = ""
   for _, p in ipairs(getCandidatePaths(relPath)) do
+    lastTried = p
     local f, err = io.open(p, mode)
     if f then
-      local base = p:gsub("\\", "/"):sub(1, -(#relPath + 2))
+      -- Derive the module root from the successful full path
+      local normalized = p:gsub("\\", "/")
+      local base = normalized:sub(1, -(#relPath + 2))
       if base ~= "" and base ~= RESOLVED_MOD_PATH then
         RESOLVED_MOD_PATH = base
         log_rgl("[AI-ENH] Auto-resolved module path: " .. RESOLVED_MOD_PATH)
@@ -134,7 +158,8 @@ local function openModFile(relPath, mode)
     end
     if err then lastErr = err end
   end
-  log_rgl(string.format("[AI-ENH] Failed to open '%s' (%s): %s", relPath, mode, tostring(lastErr)))
+  log_rgl(string.format("[AI-ENH] Failed to open '%s' (%s). Last tried: %s  (%s)",
+    relPath, mode, lastTried, tostring(lastErr)))
   return nil, lastErr
 end
 
@@ -145,13 +170,13 @@ do
     probe:close()
     log_rgl("[AI-ENH] Module path verified: " .. RESOLVED_MOD_PATH)
   else
-    log_rgl("[AI-ENH] Module path still unverified: " .. (MOD_PATH ~= "" and MOD_PATH or "UNKNOWN"))
+    log_rgl("[AI-ENH] Module path still unverified. MOD_NAME=" .. MOD_NAME .. "  MOD_PATH=" .. tostring(MOD_PATH))
   end
 end
 
 -- 2. Load saved player config (with migration for legacy 999999 ms toggles)
 local USER_CFG_PATH = (RESOLVED_MOD_PATH ~= "") and (RESOLVED_MOD_PATH .. "/lua/ai_user_cfg.lua") or ""
-if MOD_PATH ~= "" then
+if MOD_NAME ~= "" then
   local loader = nil
   for _, p in ipairs(getCandidatePaths("lua/ai_user_cfg.lua")) do
     local fn = loadfile(p)
@@ -213,7 +238,7 @@ end
 
 -- 3. Auto-detect kick animation IDs from the active mod's actions.txt
 local KICK_ANIMS = {}
-if MOD_PATH ~= "" then
+do
   local f = openModFile("actions.txt", "r")
   if f then
     local idx = -1
@@ -257,7 +282,7 @@ local formVarIdx    = nil
 local formVarName   = "none"
 local bestFormScore = 0
 
-if MOD_PATH ~= "" then
+do
   local f = openModFile("variables.txt", "r")
   if f then
     local idx = -1
@@ -301,7 +326,7 @@ local WHITE_MESH_ID  = -1
 local CHK_OFF_MESH   = -1
 local CHK_ON_MESH    = -1
 
-if MOD_PATH ~= "" then
+do
   local f = openModFile("presentations.txt", "r")
   if f then
     local idx = -1
@@ -778,19 +803,17 @@ local function getMissionTemplateName(tmpl)
   if not tmpl or tmpl < 0 then return nil end
   if not tmplNamesLoaded then
     tmplNamesLoaded = true
-    if MOD_PATH ~= "" then
-      local f = openModFile("mission_templates.txt", "r")
-      if f then
-        local idx = -1
-        for line in f:lines() do
-          local name = line:match("^mst_([%w_]+)")
-          if name then
-            idx = idx + 1
-            tmplNameCache[idx] = name
-          end
+    local f = openModFile("mission_templates.txt", "r")
+    if f then
+      local idx = -1
+      for line in f:lines() do
+        local name = line:match("^mst_([%w_]+)")
+        if name then
+          idx = idx + 1
+          tmplNameCache[idx] = name
         end
-        f:close()
       end
+      f:close()
     end
   end
   return tmplNameCache[tmpl]
