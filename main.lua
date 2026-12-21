@@ -8,11 +8,11 @@ local CFG = {
   tacticalTick    = 0.20, -- 5 Hz: Gang-up limiter + Utility AI + steering + standoff watchdog
 
   -- 0. Elite threshold for feints & sidestep dodges
-  eliteMinSkill   = 0.55,
+  eliteMinSkill   = 0.40,
 
   -- 1. Gang-up limiter
   reach           = 3.5,
-  cap             = 2,
+  cap             = 3,
   searchDist      = 10.0,
   nudgeMs         = 800,
 
@@ -24,8 +24,8 @@ local CFG = {
   -- 3. Behavior Tree Defense (block scaling + Kick Avoidance)
   blockReach      = 2.6,
   blockMs         = 400,
-  reactChance     = { 0.72, 0.94 },
-  reactMs         = { 320, 120 },
+  reactChance     = { 0.80, 0.97 },
+  reactMs         = { 260, 100 },
   dirAccuracy     = { 0.96, 0.98 },
   jitter          = 0.15,
   kickDodgeDist   = 1.65,
@@ -204,10 +204,10 @@ else
 end
 
 -- 5. Auto-detect safe native presentation & UI meshes for the modern popup GUI
-local HOST_PRSNT_ID  = -1
-local WHITE_MESH_ID  = -1
-local CHK_OFF_MESH   = -1
-local CHK_ON_MESH    = -1
+local HOST_PRSNT_ID = -1
+local WHITE_MESH_ID = -1
+local CHK_OFF_MESH  = -1
+local CHK_ON_MESH   = -1
 
 if MOD_PATH ~= "" then
   local f = io.open(MOD_PATH .. "/presentations.txt", "r")
@@ -344,10 +344,10 @@ local function buildPopupUI()
   ui = {}
   -- Warband presentation space: 1000 x 750
   -- Centered dark-slate modern card: X = 215..785 (w=570), Y = 85..665 (h=580)
-  drawRect(211, 81, 578, 588, 0x3B82F6, 0xCC)  -- subtle blue accent border
-  drawRect(215, 85, 570, 580, 0x0F172A, 0xF0)  -- dark slate card background
-  drawRect(215, 602, 570, 63, 0x1E293B, 0xFF)  -- header bar
-  drawRect(240, 348, 520, 2, 0x334155, 0xDD)   -- divider
+  drawRect(211, 81, 578, 588, 0x3B82F6, 0xCC) -- subtle blue accent border
+  drawRect(215, 85, 570, 580, 0x0F172A, 0xF0) -- dark slate card background
+  drawRect(215, 602, 570, 63, 0x1E293B, 0xFF) -- header bar
+  drawRect(240, 348, 520, 2, 0x334155, 0xDD)  -- divider
 
   drawLabel("AI ENHANCEMENT CONFIG", 355, 620, 1080, 0xFFFFFF)
   drawLabel("COMBAT & SPACING PARAMETERS", 245, 566, 760, 0x60A5FA)
@@ -450,18 +450,81 @@ if HAS_POPUP_GUI then
 end
 
 -- Fallback text menu (only used if a mod lacks the required popup presentation/meshes)
-local fallbackOpen = false
-local fallbackIdx  = 1
+local fallbackOpen   = false
+local fallbackIdx    = 1
 local FALLBACK_ITEMS = {
-  { name = "Low-Tier Block Rate",   get = function() return math.floor(CFG.reactChance[1]*100+0.5).."%" end, step = function(d) CFG.reactChance[1] = clamp01(CFG.reactChance[1]+d*0.05) end },
-  { name = "Elite/Lord Block Rate", get = function() return math.floor(CFG.reactChance[2]*100+0.5).."%" end, step = function(d) CFG.reactChance[2] = clamp01(CFG.reactChance[2]+d*0.05) end },
-  { name = "Gang-Up Cap",           get = function() return tostring(CFG.cap) end,                            step = function(d) CFG.cap = math.max(1, math.min(10, CFG.cap+d)) end },
-  { name = "Elite Skill Cutoff",    get = function() return math.floor(CFG.eliteMinSkill*100+0.5).."%" end,  step = function(d) CFG.eliteMinSkill = clamp01(CFG.eliteMinSkill+d*0.05) end },
-  { name = "Bot Kicks",             get = function() return CFG.enableKick and "ON" or "OFF" end,             step = function() CFG.enableKick = not CFG.enableKick end },
-  { name = "Bot Feints",            get = function() return CFG.enableFeint and "ON" or "OFF" end,            step = function() CFG.enableFeint = not CFG.enableFeint end },
-  { name = "Sidestep Dodges",       get = function() return CFG.enableSideDodge and "ON" or "OFF" end,        step = function() CFG.enableSideDodge = not CFG.enableSideDodge end },
-  { name = "Line Spread Steering",  get = function() return CFG.steerEnabled and "ON" or "OFF" end,           step = function() CFG.steerEnabled = not CFG.steerEnabled end },
-  { name = "Anti-Standoff Fix",     get = function() return CFG.antiStandoff and "ON" or "OFF" end,           step = function() CFG.antiStandoff = not CFG.antiStandoff end },
+  {
+    name = "Low-Tier Block Rate",
+    get = function() return math.floor(CFG.reactChance[1] * 100 + 0.5) .. "%" end,
+    step = function(
+        d)
+      CFG.reactChance[1] = clamp01(CFG.reactChance[1] + d * 0.05)
+    end
+  },
+  {
+    name = "Elite/Lord Block Rate",
+    get = function() return math.floor(CFG.reactChance[2] * 100 + 0.5) .. "%" end,
+    step = function(
+        d)
+      CFG.reactChance[2] = clamp01(CFG.reactChance[2] + d * 0.05)
+    end
+  },
+  {
+    name = "Gang-Up Cap",
+    get = function() return tostring(CFG.cap) end,
+    step = function(
+        d)
+      CFG.cap = math.max(1, math.min(10, CFG.cap + d))
+    end
+  },
+  {
+    name = "Elite Skill Cutoff",
+    get = function() return math.floor(CFG.eliteMinSkill * 100 + 0.5) .. "%" end,
+    step = function(
+        d)
+      CFG.eliteMinSkill = clamp01(CFG.eliteMinSkill + d * 0.05)
+    end
+  },
+  {
+    name = "Bot Kicks",
+    get = function() return CFG.enableKick and "ON" or "OFF" end,
+    step = function()
+      CFG.enableKick = not
+          CFG.enableKick
+    end
+  },
+  {
+    name = "Bot Feints",
+    get = function() return CFG.enableFeint and "ON" or "OFF" end,
+    step = function()
+      CFG.enableFeint = not
+          CFG.enableFeint
+    end
+  },
+  {
+    name = "Sidestep Dodges",
+    get = function() return CFG.enableSideDodge and "ON" or "OFF" end,
+    step = function()
+      CFG.enableSideDodge = not
+          CFG.enableSideDodge
+    end
+  },
+  {
+    name = "Line Spread Steering",
+    get = function() return CFG.steerEnabled and "ON" or "OFF" end,
+    step = function()
+      CFG.steerEnabled = not
+          CFG.steerEnabled
+    end
+  },
+  {
+    name = "Anti-Standoff Fix",
+    get = function() return CFG.antiStandoff and "ON" or "OFF" end,
+    step = function()
+      CFG.antiStandoff = not
+          CFG.antiStandoff
+    end
+  },
 }
 local function renderFallbackMenu()
   game.display_message("=== AI ENHANCEMENT CONFIG (Up/Down: Select | Left/Right: Edit | PgDn: Save) ===", 0xFFDD55)
@@ -568,9 +631,13 @@ local function buildSpatialGrid(alive, pos)
     local cx = math.floor(pos[a][1] / CELL_SIZE)
     local cy = math.floor(pos[a][2] / CELL_SIZE)
     local row = grid[cx]
-    if not row then row = {}; grid[cx] = row end
+    if not row then
+      row = {}; grid[cx] = row
+    end
     local cell = row[cy]
-    if not cell then cell = {}; row[cy] = cell end
+    if not cell then
+      cell = {}; row[cy] = cell
+    end
     cell[#cell + 1] = a
   end
   return grid
@@ -632,34 +699,34 @@ local function isFootBot(a)
 end
 
 ---------------------------------------------------------------- STATE TABLES & MISSION RESET
-local nudging       = {}
-local dodges        = {}
-local pendingBlk    = {}
-local blockStart    = {}
-local goapState     = {}
-local steering      = {}
-local stuckSide     = {}
-local lastMovingMs  = {} -- [agent] = last timestamp when bot was actively advancing
+local nudging        = {}
+local dodges         = {}
+local pendingBlk     = {}
+local blockStart     = {}
+local goapState      = {}
+local steering       = {}
+local stuckSide      = {}
+local lastMovingMs   = {} -- [agent] = last timestamp when bot was actively advancing
 local lastTargetDist = {} -- [agent] = { target = t, dist = d }
-local lastAliveCnt  = 0
-local lastKillMs    = 0
-local lastWatchMs   = 0
+local lastAliveCnt   = 0
+local lastKillMs     = 0
+local lastWatchMs    = 0
 
 local function resetBattleState()
-  nudging      = {}
-  dodges       = {}
-  pendingBlk   = {}
-  blockStart   = {}
-  goapState    = {}
+  nudging        = {}
+  dodges         = {}
+  pendingBlk     = {}
+  blockStart     = {}
+  goapState      = {}
   steering       = {}
   stuckSide      = {}
   lastMovingMs   = {}
   lastTargetDist = {}
   lastAliveCnt   = 0
-  lastKillMs   = getTime()
-  lastWatchMs  = 0
-  aiMenuActive = false
-  fallbackOpen = false
+  lastKillMs     = getTime()
+  lastWatchMs    = 0
+  aiMenuActive   = false
+  fallbackOpen   = false
 end
 
 local function getGoap(a)
