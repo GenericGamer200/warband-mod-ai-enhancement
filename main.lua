@@ -73,58 +73,59 @@ end
 
 ---------------------------------------------------------------- CONFIG (EDIT HERE)
 local CFG = {
-  enabled         = true,
-  debug_messages  = true,
-  diagIntervalMs  = 5000,
+  enabled             = true,
+  debug_messages      = false, -- Verbose logs only (API scan, probe, steer samples)
+  diagIntervalMs      = 5000,  -- Stats interval when debug_messages = true
+  telemetryIntervalMs = 15000, -- Clean stats interval even when debug_messages = false
 
-  fastTick        = 0.05, -- 20 Hz: BT reflexes (block, kick dodge, action-sequence execution)
-  tacticalTick    = 0.20, -- 5 Hz: Gang-up limiter + Utility AI + steering + standoff watchdog
+  fastTick            = 0.05,  -- 20 Hz: BT reflexes (block, kick dodge, action-sequence execution)
+  tacticalTick        = 0.20,  -- 5 Hz: Gang-up limiter + Utility AI + steering + standoff watchdog
 
-  eliteMinSkill   = 0.40,
+  eliteMinSkill       = 0.40,
 
   -- Gang-up limiter
-  reach           = 3.5,
-  cap             = 3,
-  searchDist      = 5.5,
-  nudgeMs         = 450,
+  reach               = 3.5,
+  cap                 = 3,
+  searchDist          = 5.5,
+  nudgeMs             = 450,
 
-  profRef         = 200,
-  levelRef        = 40,
-  profWeight      = 0.75,
+  profRef             = 200,
+  levelRef            = 40,
+  profWeight          = 0.75,
 
-  blockReach      = 2.6,
-  blockMs         = 400,
-  reactChance     = { 0.80, 0.97 },
-  reactMs         = { 260, 100 },
-  dirAccuracy     = { 0.96, 0.98 },
-  jitter          = 0.15,
-  kickDodgeDist   = 1.65,
-  kickDodgeMs     = 220,
-  kickDodgeCdMs   = 2400, -- cooldown per bot so they don't spam-retreat
+  blockReach          = 2.6,
+  blockMs             = 400,
+  reactChance         = { 0.80, 0.97 },
+  reactMs             = { 260, 100 },
+  dirAccuracy         = { 0.96, 0.98 },
+  jitter              = 0.15,
+  kickDodgeDist       = 1.65,
+  kickDodgeMs         = 220,
+  kickDodgeCdMs       = 2400,
 
-  enableKick      = true,
-  enableFeint     = true,
-  enableSideDodge = true,
-  kickReach       = 1.65,
-  kickLockMs      = 550,
-  kickCooldownMs  = 2800,
-  feintHoldMs     = 190,
-  feintCooldownMs = 2200,
-  sideDodgeDist   = 130,
-  sideDodgeMs     = 350,
-  sideDodgeCdMs   = 2600,
+  enableKick          = true,
+  enableFeint         = true,
+  enableSideDodge     = true,
+  kickReach           = 1.65,
+  kickLockMs          = 550,
+  kickCooldownMs      = 2800,
+  feintHoldMs         = 190,
+  feintCooldownMs     = 2200,
+  sideDodgeDist       = 130,
+  sideDodgeMs         = 350,
+  sideDodgeCdMs       = 2600,
 
-  steerEnabled    = true,
-  steerMinDist    = 4.5,
-  steerMaxDist    = 35.0,
-  allySepDist     = 2.2,
-  unstuckSpeed    = 0.6,
-  advanceGraceMs  = 1800,
+  steerEnabled        = true,
+  steerMinDist        = 4.5,
+  steerMaxDist        = 35.0,
+  allySepDist         = 2.2,
+  unstuckSpeed        = 0.6,
+  advanceGraceMs      = 1800,
 
-  antiStandoff    = true,
-  standoffSec     = 18,
-  standoffMinDist = 12.0,
-  standoffMaxDist = 75.0,
+  antiStandoff        = true,
+  standoffSec         = 18,
+  standoffMinDist     = 12.0,
+  standoffMaxDist     = 75.0,
 }
 
 math.randomseed(math.floor(getTime()))
@@ -134,63 +135,94 @@ local function clamp01(x)
   return x
 end
 
----------------------------------------------------------------- ACTION DIAGNOSTICS
+---------------------------------------------------------------- ALWAYS-ON DIAGNOSTICS & ERROR TRACKING
 local _diag = {
-  lastFlushMs = 0,
-  fastTicks   = 0,
-  tacTicks    = 0,
-  aliveBots   = 0,
-  blocks      = 0,
-  kicks       = 0,
-  kickFail    = 0,
-  kickDodges  = 0,
-  feints      = 0,
-  sideDodges  = 0,
-  nudges      = 0,
-  standoffs   = 0,
-  steers      = 0,
-  steerBad    = 0,
-  steerSamples = 0,
-  firstLogged = {},
+  lastFlushMs   = 0,
+  fastTicks     = 0,
+  tacTicks      = 0,
+  aliveBots     = 0,
+  blocks        = 0,
+  kicks         = 0,
+  kickFail      = 0,
+  kickDodges    = 0,
+  feints        = 0,
+  sideDodges    = 0,
+  nudges        = 0,
+  standoffs     = 0,
+  steers        = 0,
+  steerBad      = 0,
+  errors        = 0,
+  steerSamples  = 0,
+  firstLogged   = {},
+  errorLogged   = {},
 }
 
 local function diagReset()
-  _diag.lastFlushMs = getTime()
-  _diag.fastTicks   = 0
-  _diag.tacTicks    = 0
-  _diag.aliveBots   = 0
-  _diag.blocks      = 0
-  _diag.kicks       = 0
-  _diag.kickFail    = 0
-  _diag.kickDodges  = 0
-  _diag.feints      = 0
-  _diag.sideDodges  = 0
-  _diag.nudges      = 0
-  _diag.standoffs   = 0
-  _diag.steers      = 0
-  _diag.steerBad    = 0
+  _diag.lastFlushMs  = getTime()
+  _diag.fastTicks    = 0
+  _diag.tacTicks     = 0
+  _diag.aliveBots    = 0
+  _diag.blocks       = 0
+  _diag.kicks        = 0
+  _diag.kickFail     = 0
+  _diag.kickDodges   = 0
+  _diag.feints       = 0
+  _diag.sideDodges   = 0
+  _diag.nudges       = 0
+  _diag.standoffs    = 0
+  _diag.steers       = 0
+  _diag.steerBad     = 0
+  _diag.errors       = 0
   _diag.steerSamples = 0
-  _diag.firstLogged = {}
+  _diag.firstLogged  = {}
+  _diag.errorLogged  = {}
 end
 
+-- Always logged once per battle per key (even when debug_messages = false)
 local function diagEvent(key, msg)
-  if not CFG.debug_messages then return end
   if not _diag.firstLogged[key] then
     _diag.firstLogged[key] = true
     safeLog("[AI-ENH][ACT] " .. tostring(msg))
   end
 end
 
+-- Always logs unique runtime errors with traceback (prevents log spam in loops)
+local function logError(context, err)
+  _diag.errors = _diag.errors + 1
+  local errKey = tostring(context) .. ":" .. tostring(err):sub(1, 120)
+  if not _diag.errorLogged[errKey] then
+    _diag.errorLogged[errKey] = true
+    safeLog(string.format("[AI-ENH][ERR] %s -> %s", tostring(context), tostring(err)))
+  end
+end
+
+local function safeRun(context, fn, ...)
+  local args = { ... }
+  local ok, res = xpcall(function()
+    return fn(unpack(args))
+  end, function(e)
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+      return debug.traceback(tostring(e), 2)
+    end
+    return tostring(e)
+  end)
+  if not ok then
+    logError(context, res)
+    return true
+  end
+  return res
+end
+
 local function diagFlush(now)
-  if not CFG.debug_messages then return end
-  if (now - _diag.lastFlushMs) < CFG.diagIntervalMs then return end
+  local interval = CFG.debug_messages and CFG.diagIntervalMs or CFG.telemetryIntervalMs
+  if (now - _diag.lastFlushMs) < interval then return end
   _diag.lastFlushMs = now
   safeLog(string.format(
-    "[AI-ENH][STATS] fast=%d tac=%d bots=%d | blk=%d kick=%d(fail=%d) kDodge=%d feint=%d sDodge=%d nudge=%d standoff=%d steer=%d steerBad=%d",
+    "[AI-ENH][STATS] fast=%d tac=%d bots=%d | blk=%d kick=%d(fail=%d) kDodge=%d feint=%d sDodge=%d nudge=%d steer=%d(bad=%d) standoff=%d err=%d",
     _diag.fastTicks, _diag.tacTicks, _diag.aliveBots,
     _diag.blocks, _diag.kicks, _diag.kickFail, _diag.kickDodges,
-    _diag.feints, _diag.sideDodges, _diag.nudges, _diag.standoffs,
-    _diag.steers, _diag.steerBad
+    _diag.feints, _diag.sideDodges, _diag.nudges,
+    _diag.steers, _diag.steerBad, _diag.standoffs, _diag.errors
   ))
   _diag.fastTicks  = 0
   _diag.tacTicks   = 0
@@ -204,6 +236,7 @@ local function diagFlush(now)
   _diag.standoffs  = 0
   _diag.steers     = 0
   _diag.steerBad   = 0
+  _diag.errors     = 0
 end
 
 ---------------------------------------------------------------- ON-SCREEN MESSAGE HELPER (IN-GAME)
@@ -318,7 +351,7 @@ local function openModFile(relPath, mode)
       local base = normalized:sub(1, -(#relPath + 2))
       if base ~= "" and base ~= RESOLVED_MOD_PATH then
         RESOLVED_MOD_PATH = base
-        safeLog("[AI-ENH] Auto-resolved module path: " .. RESOLVED_MOD_PATH)
+        safeLog("[AI-ENH][BOOT] Auto-resolved module path: " .. RESOLVED_MOD_PATH)
       end
       return f, p
     end
@@ -327,9 +360,9 @@ local function openModFile(relPath, mode)
   end
   if not loggedOpenFail[relPath .. ":" .. mode] then
     loggedOpenFail[relPath .. ":" .. mode] = true
-    safeLog(string.format("[AI-ENH] Failed '%s' (%s). First errors:", relPath, mode))
+    safeLog(string.format("[AI-ENH][WARN] Failed '%s' (%s). First errors:", relPath, mode))
     for i = 1, math.min(6, #tried) do
-      safeLog("[AI-ENH]   " .. tried[i])
+      safeLog("[AI-ENH][WARN]   " .. tried[i])
     end
   end
   return nil, lastErr
@@ -339,9 +372,9 @@ do
   local probe = openModFile("actions.txt", "r")
   if probe then
     probe:close()
-    safeLog("[AI-ENH] Module path verified: " .. RESOLVED_MOD_PATH)
+    safeLog("[AI-ENH][BOOT] Module path verified: " .. RESOLVED_MOD_PATH)
   else
-    safeLog("[AI-ENH] Direct .txt read unavailable. MOD_NAME=" .. MOD_NAME .. "  MOD_PATH=" .. tostring(MOD_PATH))
+    safeLog("[AI-ENH][WARN] Direct .txt read unavailable. MOD_NAME=" .. MOD_NAME .. " MOD_PATH=" .. tostring(MOD_PATH))
   end
 end
 
@@ -363,7 +396,9 @@ do
       end
     end
     f:close()
-    safeLog("[AI-ENH] Auto-loaded kick anims from actions.txt (count=" .. tostring(kickAnimCount) .. ")")
+    safeLog("[AI-ENH][BOOT] Kick anims loaded from actions.txt (count=" .. tostring(kickAnimCount) .. ")")
+  else
+    safeLog("[AI-ENH][WARN] Kick dodge disabled until actions.txt is readable (count=0)")
   end
 end
 
@@ -389,7 +424,7 @@ local function autoCalibrateStats(aliveAgents)
   CFG.levelRef          = math.max(40, math.floor(maxLvl * 0.95))
   skillCache, heroCache = {}, {}
   calibrated            = true
-  safeLog(string.format("[AI-ENH] Auto-calibrated stats for mod -> profRef=%d, levelRef=%d", CFG.profRef, CFG.levelRef))
+  safeLog(string.format("[AI-ENH][CALIB] profRef=%d levelRef=%d (sampleBots=%d)", CFG.profRef, CFG.levelRef, #aliveAgents))
 end
 
 ---------------------------------------------------------------- HELPERS & O(N) SPATIAL GRID
@@ -521,6 +556,7 @@ end
 ---------------------------------------------------------------- MISSION TEMPLATE CHECK
 local tmplNameCache = {}
 local tmplNamesLoaded = false
+local tmplNameCount = 0
 local function getMissionTemplateName(tmpl)
   if not tmpl or tmpl < 0 then return nil end
   if not tmplNamesLoaded then
@@ -533,9 +569,13 @@ local function getMissionTemplateName(tmpl)
         if name then
           idx = idx + 1
           tmplNameCache[idx] = name
+          tmplNameCount = tmplNameCount + 1
         end
       end
       f:close()
+      safeLog("[AI-ENH][BOOT] Loaded mission_templates.txt names (count=" .. tostring(tmplNameCount) .. ")")
+    else
+      safeLog("[AI-ENH][WARN] mission_templates.txt unreadable; field/peaceful filters will return false")
     end
   end
   return tmplNameCache[tmpl]
@@ -617,19 +657,22 @@ local function updateStandoffWatchdog(tmpl, alive, pos, team, now)
     local playerTeam = getPlayerTeam()
     -- Once armies are within 48m, ALWAYS issue Charge (3) so clashing lines never pull back to reform
     local order = (gap <= 48.0) and 3 or 7
+    local orderedTeams = {}
     if game.set_show_messages then game.set_show_messages(0) end
     for _, t in ipairs(teams) do
       if t ~= playerTeam then
         game.team_give_order(t, 0, order)
         game.team_give_order(t, 2, order)
+        orderedTeams[#orderedTeams + 1] = tostring(t)
       end
     end
     if game.set_show_messages then game.set_show_messages(1) end
     lastWatchMs = now
     _diag.standoffs = _diag.standoffs + 1
-    if CFG.debug_messages then
-      safeLog(string.format("[AI-ENH][ACT] Standoff Watchdog triggered (gap=%.1fm, order=%d)", gap, order))
-    end
+    safeLog(string.format(
+      "[AI-ENH][ACT] Standoff Watchdog gap=%.1fm order=%d playerTeam=%d ordered=[%s]",
+      gap, order, playerTeam, table.concat(orderedTeams, ",")
+    ))
   end
 end
 
@@ -695,19 +738,18 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
               local lat = (sepX * rx + sepY * ry) * 2.0 + sidestep
               local wx = ax + ux * 5.0 + rx * lat
               local wy = ay + uy * 5.0 + ry * lat
-              game.agent_get_position(2, a) -- fills the REAL register 2 with the bot's own position
-              local p = game.preg[2]        -- take a copy
+              game.agent_get_position(2, a)
+              local p = game.preg[2]
               p.o.x = wx
               p.o.y = wy
-              game.preg[2] = p -- write it back
-              -- diagnostics: prove the destination really is where we computed it (not the origin / spawn)
+              game.preg[2] = p
               local chk = game.preg[2].o
               if math.abs(chk.x - wx) > 0.1 or math.abs(chk.y - wy) > 0.1 then
                 _diag.steerBad = _diag.steerBad + 1
                 diagEvent("steer_bad", string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk.y))
               end
               _diag.steers = _diag.steers + 1
-              if _diag.steerSamples < 6 then
+              if CFG.debug_messages and _diag.steerSamples < 6 then
                 _diag.steerSamples = _diag.steerSamples + 1
                 safeLog(string.format("[AI-ENH][STEER] agent=%d at=(%.1f,%.1f) dest=(%.1f,%.1f) enemy=(%.1f,%.1f) enemyDist=%.1f",
                   a, ax, ay, wx, wy, pos[t][1], pos[t][2], d))
@@ -974,7 +1016,7 @@ local function onTacticalTick(tmpl)
   local now = getTime()
   _diag.tacTicks = _diag.tacTicks + 1
   local pos, team, alive = {}, {}, {}
-  if _diag.tacTicks == 5 then
+  if CFG.debug_messages and _diag.tacTicks == 5 then
     local cnt = 0
     for ag in game.agentsIt() do
       cnt = cnt + 1
@@ -1085,30 +1127,54 @@ end
 
 ---------------------------------------------------------------- REGISTER TRIGGERS
 local TI_BEFORE_MISSION_START = -1
-for i = 0, game.getNumTemplates() - 1 do
+local numTemplates = game.getNumTemplates()
+for i = 0, numTemplates - 1 do
   game.addTrigger(i, TI_BEFORE_MISSION_START, 0, 0, function()
-    resetBattleState()
-    return true
+    return safeRun("resetBattleState", resetBattleState)
   end)
   game.addTrigger(i, 0, 0, 0, function()
     if not missionAnnounced then
       missionAnnounced = true
+      local tName = tostring(getMissionTemplateName(i) or "unknown")
+      safeLog(string.format(
+        "[AI-ENH][MISSION] START tmpl=%d name=%s field=%s peaceful=%s enabled=%s",
+        i, tName, tostring(checkFieldMission(i)), tostring(isPeacefulMission(i)), tostring(CFG.enabled)
+      ))
       showMsg("AI Enhancement: Active")
     end
     return true
   end)
-  game.addTrigger(i, CFG.fastTick, 0, 0, function() return onFastTick(i) end)
-  game.addTrigger(i, CFG.tacticalTick, 0, 0, function() return onTacticalTick(i) end)
+  game.addTrigger(i, CFG.fastTick, 0, 0, function()
+    return safeRun("onFastTick", onFastTick, i)
+  end)
+  game.addTrigger(i, CFG.tacticalTick, 0, 0, function()
+    return safeRun("onTacticalTick", onTacticalTick, i)
+  end)
 end
-safeLog("[AI-ENH] Triggers registered across " .. tostring(game.getNumTemplates()) .. " mission templates.")
-for k, v in pairs(game) do
-  if tostring(k):lower():find("msg") or tostring(k):lower():find("message") then
-    safeLog("[AI-ENH][API] game." .. tostring(k) .. " = " .. type(v))
-  end
-end
+
+---------------------------------------------------------------- ALWAYS-ON STARTUP SNAPSHOT
+safeLog(string.format(
+  "[AI-ENH][BOOT] Loaded mod=%s templates=%d enabled=%s debug=%s kick=%s feint=%s sDodge=%s steer=%s standoff=%s",
+  tostring(MOD_NAME), numTemplates,
+  tostring(CFG.enabled), tostring(CFG.debug_messages),
+  tostring(CFG.enableKick), tostring(CFG.enableFeint), tostring(CFG.enableSideDodge),
+  tostring(CFG.steerEnabled), tostring(CFG.antiStandoff)
+))
+safeLog(string.format(
+  "[AI-ENH][BOOT] APIs agentsIt=%s kick=%s order=%s setDest=%s setDef=%s setAtk=%s clearMode=%s rethink=%s msg=%s",
+  type(game.agentsIt), type(game.agent_kick), type(game.team_give_order),
+  type(game.agent_set_scripted_destination), type(game.agent_set_defend_action),
+  type(game.agent_set_attack_action), type(game.agent_clear_scripted_mode),
+  type(game.agent_force_rethink), type(game.display_message)
+))
 
 ---------------------------------------------------------------- MAIN MENU API CHECK (DEBUG ONLY)
 if CFG.debug_messages then
+  for k, v in pairs(game) do
+    if tostring(k):lower():find("msg") or tostring(k):lower():find("message") then
+      safeLog("[AI-ENH][API] game." .. tostring(k) .. " = " .. type(v))
+    end
+  end
   for k, v in pairs(_G) do
     local low = tostring(k):lower()
     if low:find("frame") or low:find("tick") or low:find("window") or low:find("menu") or low:find("hook") or low:find("prsnt") then
