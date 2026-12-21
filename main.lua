@@ -75,21 +75,32 @@ local RESOLVED_MOD_PATH = MOD_PATH
 
 local function getCandidatePaths(relPath)
   local list = {}
-  if RESOLVED_MOD_PATH ~= "" then
-    list[#list + 1] = RESOLVED_MOD_PATH .. "/" .. relPath
+  local seen = {}
+  local function add(p)
+    if p and p ~= "" and not seen[p] then
+      seen[p] = true
+      list[#list + 1] = p
+    end
   end
+
+  if RESOLVED_MOD_PATH ~= "" then
+    add(RESOLVED_MOD_PATH .. "/" .. relPath)
+    add((RESOLVED_MOD_PATH .. "/" .. relPath):gsub("/", "\\"))
+  end
+
   if MOD_PATH ~= "" then
     local bases = {
       MOD_PATH,
       "../" .. MOD_PATH,
       "./" .. MOD_PATH,
       "../../" .. MOD_PATH,
+      "C:/Program Files (x86)/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
+      "C:/Program Files/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
     }
     for _, b in ipairs(bases) do
       local fwd = b .. "/" .. relPath
-      if fwd ~= list[1] then list[#list + 1] = fwd end
-      local bck = fwd:gsub("/", "\\")
-      if bck ~= fwd then list[#list + 1] = bck end
+      add(fwd)
+      add(fwd:gsub("/", "\\"))
     end
   end
   return list
@@ -534,6 +545,18 @@ local function renderFallbackMenu()
   end
 end
 
+local pgdnWasDown = false
+local function isKeyPressedEdge(key)
+  if game.key_clicked(key) then return true end
+  if key == KEY_PGDN and game.key_is_down then
+    local down = game.key_is_down(key)
+    local pressed = (down and not pgdnWasDown)
+    pgdnWasDown = down
+    return pressed
+  end
+  return false
+end
+
 local function pollConfigHotkey()
   if HAS_POPUP_GUI then
     -- Clear hijack flag if the player dismissed the popup with Esc
@@ -541,7 +564,7 @@ local function pollConfigHotkey()
       aiMenuActive = false
       return
     end
-    if game.key_clicked(KEY_PGDN) then
+    if isKeyPressedEdge(KEY_PGDN) then
       if aiMenuActive then
         saveUserConfig()
         aiMenuActive = false
@@ -553,7 +576,7 @@ local function pollConfigHotkey()
       end
     end
   else
-    if game.key_clicked(KEY_PGDN) then
+    if isKeyPressedEdge(KEY_PGDN) then
       fallbackOpen = not fallbackOpen
       if fallbackOpen then
         renderFallbackMenu()
@@ -1003,9 +1026,8 @@ end
 
 ---------------------------------------------------------------- BEHAVIOR TREE (FAST TICK 0.05s)
 local function onFastTick(tmpl)
-  local now = getTime()
-  pollConfigHotkey()
   if isPeacefulMission(tmpl) then return true end
+  local now = getTime()
 
   for a, expire in pairs(dodges) do
     if not game.agent_is_alive(a) or now >= expire then
@@ -1236,6 +1258,10 @@ local TI_BEFORE_MISSION_START = -1
 for i = 0, game.getNumTemplates() - 1 do
   game.addTrigger(i, TI_BEFORE_MISSION_START, 0, 0, function()
     resetBattleState()
+    return true
+  end)
+  game.addTrigger(i, 0, 0, 0, function()
+    pollConfigHotkey()
     return true
   end)
   game.addTrigger(i, CFG.fastTick, 0, 0, function() return onFastTick(i) end)
