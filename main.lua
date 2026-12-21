@@ -67,15 +67,76 @@ local function clamp01(x)
 end
 
 ---------------------------------------------------------------- UNIVERSAL AUTO-DETECT MOD DATA
--- 1. Active module path directly from Lua's script file path
+-- 1. Active module path directly from Lua's script file path (normalized + multi-prefix auto-detect)
 local src = debug.getinfo(1, "S").source or ""
-local MOD_PATH = src:match("^@?(.-)[/\\]lua[/\\][^/\\]+$") or ""
-log_rgl("[AI-ENH] Active module path: " .. (MOD_PATH ~= "" and MOD_PATH or "UNKNOWN"))
+local RAW_MOD_PATH = src:match("^@?(.-)[/\\]lua[/\\][^/\\]+$") or ""
+local MOD_PATH = RAW_MOD_PATH:gsub("\\", "/"):gsub("/+$", "")
+local RESOLVED_MOD_PATH = MOD_PATH
+
+local function getCandidatePaths(relPath)
+  local list = {}
+  if RESOLVED_MOD_PATH ~= "" then
+    list[#list + 1] = RESOLVED_MOD_PATH .. "/" .. relPath
+  end
+  if MOD_PATH ~= "" then
+    local bases = {
+      MOD_PATH,
+      "../" .. MOD_PATH,
+      "./" .. MOD_PATH,
+      "../../" .. MOD_PATH,
+    }
+    for _, b in ipairs(bases) do
+      local fwd = b .. "/" .. relPath
+      if fwd ~= list[1] then list[#list + 1] = fwd end
+      local bck = fwd:gsub("/", "\\")
+      if bck ~= fwd then list[#list + 1] = bck end
+    end
+  end
+  return list
+end
+
+local function openModFile(relPath, mode)
+  mode = mode or "r"
+  local lastErr = "no module path"
+  for _, p in ipairs(getCandidatePaths(relPath)) do
+    local f, err = io.open(p, mode)
+    if f then
+      local base = p:gsub("\\", "/"):sub(1, -(#relPath + 2))
+      if base ~= "" and base ~= RESOLVED_MOD_PATH then
+        RESOLVED_MOD_PATH = base
+        log_rgl("[AI-ENH] Auto-resolved module path prefix: " .. RESOLVED_MOD_PATH)
+      end
+      return f, p
+    end
+    if err then lastErr = err end
+  end
+  log_rgl(string.format("[AI-ENH] Failed to open '%s' (mode=%s): %s", relPath, mode, tostring(lastErr)))
+  return nil, lastErr
+end
+
+-- Probe module folder immediately so RESOLVED_MOD_PATH is locked in for all reads/writes
+do
+  local probe, probePath = openModFile("presentations.txt", "r")
+  if probe then
+    probe:close()
+    log_rgl("[AI-ENH] Active module path verified: " .. tostring(probePath))
+  else
+    log_rgl("[AI-ENH] Active module path (unverified): " .. (MOD_PATH ~= "" and MOD_PATH or "UNKNOWN"))
+  end
+end
 
 -- 2. Load saved player config if present (with migration for legacy 999999 ms toggles)
-local USER_CFG_PATH = (MOD_PATH ~= "") and (MOD_PATH .. "/lua/ai_user_cfg.lua") or ""
-if USER_CFG_PATH ~= "" then
-  local loader = loadfile(USER_CFG_PATH)
+local USER_CFG_PATH = (RESOLVED_MOD_PATH ~= "") and (RESOLVED_MOD_PATH .. "/lua/ai_user_cfg.lua") or ""
+if MOD_PATH ~= "" then
+  local loader = nil
+  for _, p in ipairs(getCandidatePaths("lua/ai_user_cfg.lua")) do
+    local fn = loadfile(p)
+    if fn then
+      loader = fn
+      USER_CFG_PATH = p
+      break
+    end
+  end
   if loader then
     local ok, saved = pcall(loader)
     if ok and type(saved) == "table" then
@@ -100,9 +161,10 @@ if USER_CFG_PATH ~= "" then
 end
 
 local function saveUserConfig()
-  if USER_CFG_PATH == "" then return end
-  local f = io.open(USER_CFG_PATH, "w")
+  if MOD_PATH == "" then return end
+  local f, usedPath = openModFile("lua/ai_user_cfg.lua", "w")
   if not f then return end
+  USER_CFG_PATH = usedPath
   f:write("return {\n")
   f:write(string.format("  reactChance = { %.2f, %.2f },\n", CFG.reactChance[1], CFG.reactChance[2]))
   f:write(string.format("  cap = %d,\n", CFG.cap))
@@ -122,7 +184,7 @@ end
 -- 3. Auto-detect kick animation IDs from the active mod's actions.txt
 local KICK_ANIMS = {}
 if MOD_PATH ~= "" then
-  local f = io.open(MOD_PATH .. "/actions.txt", "r")
+  local f = openModFile("actions.txt", "r")
   if f then
     local idx = -1
     for line in f:lines() do
@@ -166,7 +228,7 @@ local formVarName   = "none"
 local bestFormScore = 0
 
 if MOD_PATH ~= "" then
-  local f = io.open(MOD_PATH .. "/variables.txt", "r")
+  local f = openModFile("variables.txt", "r")
   if f then
     local idx = -1
     for line in f:lines() do
@@ -204,13 +266,13 @@ else
 end
 
 -- 5. Auto-detect safe native presentation & UI meshes for the modern popup GUI
-local HOST_PRSNT_ID = -1
-local WHITE_MESH_ID = -1
-local CHK_OFF_MESH  = -1
-local CHK_ON_MESH   = -1
+local HOST_PRSNT_ID  = -1
+local WHITE_MESH_ID  = -1
+local CHK_OFF_MESH   = -1
+local CHK_ON_MESH    = -1
 
 if MOD_PATH ~= "" then
-  local f = io.open(MOD_PATH .. "/presentations.txt", "r")
+  local f = openModFile("presentations.txt", "r")
   if f then
     local idx = -1
     for line in f:lines() do
@@ -228,7 +290,7 @@ if MOD_PATH ~= "" then
     f:close()
   end
 
-  local fm = io.open(MOD_PATH .. "/meshes.txt", "r")
+  local fm = openModFile("meshes.txt", "r")
   if fm then
     local idx = -1
     for line in fm:lines() do
@@ -344,10 +406,10 @@ local function buildPopupUI()
   ui = {}
   -- Warband presentation space: 1000 x 750
   -- Centered dark-slate modern card: X = 215..785 (w=570), Y = 85..665 (h=580)
-  drawRect(211, 81, 578, 588, 0x3B82F6, 0xCC) -- subtle blue accent border
-  drawRect(215, 85, 570, 580, 0x0F172A, 0xF0) -- dark slate card background
-  drawRect(215, 602, 570, 63, 0x1E293B, 0xFF) -- header bar
-  drawRect(240, 348, 520, 2, 0x334155, 0xDD)  -- divider
+  drawRect(211, 81, 578, 588, 0x3B82F6, 0xCC)  -- subtle blue accent border
+  drawRect(215, 85, 570, 580, 0x0F172A, 0xF0)  -- dark slate card background
+  drawRect(215, 602, 570, 63, 0x1E293B, 0xFF)  -- header bar
+  drawRect(240, 348, 520, 2, 0x334155, 0xDD)   -- divider
 
   drawLabel("AI ENHANCEMENT CONFIG", 355, 620, 1080, 0xFFFFFF)
   drawLabel("COMBAT & SPACING PARAMETERS", 245, 566, 760, 0x60A5FA)
@@ -416,18 +478,18 @@ local function onPresentationEvent(overlayId, val)
   elseif overlayId == ui.chkStandoff then
     CFG.antiStandoff = (val == 1)
   elseif overlayId == ui.btnReset then
-    CFG.reactChance     = { 0.72, 0.94 }
-    CFG.cap             = 2
-    CFG.eliteMinSkill   = 0.55
+    CFG.reactChance     = { 0.80, 0.97 }
+    CFG.cap             = 3
+    CFG.eliteMinSkill   = 0.40
     CFG.enableKick      = true
     CFG.enableFeint     = true
     CFG.enableSideDodge = true
     CFG.steerEnabled    = true
     CFG.antiStandoff    = true
-    game.overlay_set_val(ui.numLowBlk, 72)
-    game.overlay_set_val(ui.numHighBlk, 94)
-    game.overlay_set_val(ui.numCap, 2)
-    game.overlay_set_val(ui.numElite, 55)
+    game.overlay_set_val(ui.numLowBlk, 80)
+    game.overlay_set_val(ui.numHighBlk, 97)
+    game.overlay_set_val(ui.numCap, 3)
+    game.overlay_set_val(ui.numElite, 40)
     game.overlay_set_val(ui.chkKick, 1)
     game.overlay_set_val(ui.chkFeint, 1)
     game.overlay_set_val(ui.chkDodge, 1)
@@ -450,81 +512,18 @@ if HAS_POPUP_GUI then
 end
 
 -- Fallback text menu (only used if a mod lacks the required popup presentation/meshes)
-local fallbackOpen   = false
-local fallbackIdx    = 1
+local fallbackOpen = false
+local fallbackIdx  = 1
 local FALLBACK_ITEMS = {
-  {
-    name = "Low-Tier Block Rate",
-    get = function() return math.floor(CFG.reactChance[1] * 100 + 0.5) .. "%" end,
-    step = function(
-        d)
-      CFG.reactChance[1] = clamp01(CFG.reactChance[1] + d * 0.05)
-    end
-  },
-  {
-    name = "Elite/Lord Block Rate",
-    get = function() return math.floor(CFG.reactChance[2] * 100 + 0.5) .. "%" end,
-    step = function(
-        d)
-      CFG.reactChance[2] = clamp01(CFG.reactChance[2] + d * 0.05)
-    end
-  },
-  {
-    name = "Gang-Up Cap",
-    get = function() return tostring(CFG.cap) end,
-    step = function(
-        d)
-      CFG.cap = math.max(1, math.min(10, CFG.cap + d))
-    end
-  },
-  {
-    name = "Elite Skill Cutoff",
-    get = function() return math.floor(CFG.eliteMinSkill * 100 + 0.5) .. "%" end,
-    step = function(
-        d)
-      CFG.eliteMinSkill = clamp01(CFG.eliteMinSkill + d * 0.05)
-    end
-  },
-  {
-    name = "Bot Kicks",
-    get = function() return CFG.enableKick and "ON" or "OFF" end,
-    step = function()
-      CFG.enableKick = not
-          CFG.enableKick
-    end
-  },
-  {
-    name = "Bot Feints",
-    get = function() return CFG.enableFeint and "ON" or "OFF" end,
-    step = function()
-      CFG.enableFeint = not
-          CFG.enableFeint
-    end
-  },
-  {
-    name = "Sidestep Dodges",
-    get = function() return CFG.enableSideDodge and "ON" or "OFF" end,
-    step = function()
-      CFG.enableSideDodge = not
-          CFG.enableSideDodge
-    end
-  },
-  {
-    name = "Line Spread Steering",
-    get = function() return CFG.steerEnabled and "ON" or "OFF" end,
-    step = function()
-      CFG.steerEnabled = not
-          CFG.steerEnabled
-    end
-  },
-  {
-    name = "Anti-Standoff Fix",
-    get = function() return CFG.antiStandoff and "ON" or "OFF" end,
-    step = function()
-      CFG.antiStandoff = not
-          CFG.antiStandoff
-    end
-  },
+  { name = "Low-Tier Block Rate",   get = function() return math.floor(CFG.reactChance[1]*100+0.5).."%" end, step = function(d) CFG.reactChance[1] = clamp01(CFG.reactChance[1]+d*0.05) end },
+  { name = "Elite/Lord Block Rate", get = function() return math.floor(CFG.reactChance[2]*100+0.5).."%" end, step = function(d) CFG.reactChance[2] = clamp01(CFG.reactChance[2]+d*0.05) end },
+  { name = "Gang-Up Cap",           get = function() return tostring(CFG.cap) end,                            step = function(d) CFG.cap = math.max(1, math.min(10, CFG.cap+d)) end },
+  { name = "Elite Skill Cutoff",    get = function() return math.floor(CFG.eliteMinSkill*100+0.5).."%" end,  step = function(d) CFG.eliteMinSkill = clamp01(CFG.eliteMinSkill+d*0.05) end },
+  { name = "Bot Kicks",             get = function() return CFG.enableKick and "ON" or "OFF" end,             step = function() CFG.enableKick = not CFG.enableKick end },
+  { name = "Bot Feints",            get = function() return CFG.enableFeint and "ON" or "OFF" end,            step = function() CFG.enableFeint = not CFG.enableFeint end },
+  { name = "Sidestep Dodges",       get = function() return CFG.enableSideDodge and "ON" or "OFF" end,        step = function() CFG.enableSideDodge = not CFG.enableSideDodge end },
+  { name = "Line Spread Steering",  get = function() return CFG.steerEnabled and "ON" or "OFF" end,           step = function() CFG.steerEnabled = not CFG.steerEnabled end },
+  { name = "Anti-Standoff Fix",     get = function() return CFG.antiStandoff and "ON" or "OFF" end,           step = function() CFG.antiStandoff = not CFG.antiStandoff end },
 }
 local function renderFallbackMenu()
   game.display_message("=== AI ENHANCEMENT CONFIG (Up/Down: Select | Left/Right: Edit | PgDn: Save) ===", 0xFFDD55)
@@ -631,13 +630,9 @@ local function buildSpatialGrid(alive, pos)
     local cx = math.floor(pos[a][1] / CELL_SIZE)
     local cy = math.floor(pos[a][2] / CELL_SIZE)
     local row = grid[cx]
-    if not row then
-      row = {}; grid[cx] = row
-    end
+    if not row then row = {}; grid[cx] = row end
     local cell = row[cy]
-    if not cell then
-      cell = {}; row[cy] = cell
-    end
+    if not cell then cell = {}; row[cy] = cell end
     cell[#cell + 1] = a
   end
   return grid
@@ -699,34 +694,34 @@ local function isFootBot(a)
 end
 
 ---------------------------------------------------------------- STATE TABLES & MISSION RESET
-local nudging        = {}
-local dodges         = {}
-local pendingBlk     = {}
-local blockStart     = {}
-local goapState      = {}
-local steering       = {}
-local stuckSide      = {}
-local lastMovingMs   = {} -- [agent] = last timestamp when bot was actively advancing
+local nudging       = {}
+local dodges        = {}
+local pendingBlk    = {}
+local blockStart    = {}
+local goapState     = {}
+local steering      = {}
+local stuckSide     = {}
+local lastMovingMs  = {} -- [agent] = last timestamp when bot was actively advancing
 local lastTargetDist = {} -- [agent] = { target = t, dist = d }
-local lastAliveCnt   = 0
-local lastKillMs     = 0
-local lastWatchMs    = 0
+local lastAliveCnt  = 0
+local lastKillMs    = 0
+local lastWatchMs   = 0
 
 local function resetBattleState()
-  nudging        = {}
-  dodges         = {}
-  pendingBlk     = {}
-  blockStart     = {}
-  goapState      = {}
+  nudging      = {}
+  dodges       = {}
+  pendingBlk   = {}
+  blockStart   = {}
+  goapState    = {}
   steering       = {}
   stuckSide      = {}
   lastMovingMs   = {}
   lastTargetDist = {}
   lastAliveCnt   = 0
-  lastKillMs     = getTime()
-  lastWatchMs    = 0
-  aiMenuActive   = false
-  fallbackOpen   = false
+  lastKillMs   = getTime()
+  lastWatchMs  = 0
+  aiMenuActive = false
+  fallbackOpen = false
 end
 
 local function getGoap(a)
@@ -739,30 +734,50 @@ local function getGoap(a)
 end
 
 ---------------------------------------------------------------- MISSION TEMPLATE CHECK
-local fieldTmplCache = {}
-local function checkFieldMission(tmpl)
-  if not tmpl or tmpl < 0 then return false end
-  if fieldTmplCache[tmpl] ~= nil then return fieldTmplCache[tmpl] end
-  local isField = false
-  if MOD_PATH ~= "" then
-    local f = io.open(MOD_PATH .. "/mission_templates.txt", "r")
-    if f then
-      local idx = -1
-      for line in f:lines() do
-        local name = line:match("^mst_([%w_]+)")
-        if name then
-          idx = idx + 1
-          if idx == tmpl then
-            isField = (name == "lead_charge" or name == "quick_battle_battle")
-            break
+local tmplNameCache = {}
+local tmplNamesLoaded = false
+local function getMissionTemplateName(tmpl)
+  if not tmpl or tmpl < 0 then return nil end
+  if not tmplNamesLoaded then
+    tmplNamesLoaded = true
+    if MOD_PATH ~= "" then
+      local f = openModFile("mission_templates.txt", "r")
+      if f then
+        local idx = -1
+        for line in f:lines() do
+          local name = line:match("^mst_([%w_]+)")
+          if name then
+            idx = idx + 1
+            tmplNameCache[idx] = name
           end
         end
+        f:close()
       end
-      f:close()
     end
   end
-  fieldTmplCache[tmpl] = isField
-  return isField
+  return tmplNameCache[tmpl]
+end
+
+local function checkFieldMission(tmpl)
+  local name = getMissionTemplateName(tmpl)
+  return (name == "lead_charge" or name == "quick_battle_battle")
+end
+
+-- Peaceful/dialogue missions where bots must NEVER block, kick, feint, dodge, or punch
+local PEACEFUL_MISSIONS = {
+  town_default           = true,
+  visit_town_castle      = true,
+  meeting_merchant       = true,
+  castle_visit           = true,
+  village_center         = true,
+  conversation_encounter = true,
+  wedding                = true,
+  town_center            = true,
+}
+
+local function isPeacefulMission(tmpl)
+  local name = getMissionTemplateName(tmpl)
+  return (name ~= nil and PEACEFUL_MISSIONS[name] == true)
 end
 
 ---------------------------------------------------------------- ANTI-STANDOFF WATCHDOG (TEAM ORDERS)
@@ -922,6 +937,7 @@ end
 
 ---------------------------------------------------------------- UTILITY AI & ACTION PLANNER
 local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
+  if game.agent_is_alarmed and not game.agent_is_alarmed(a) then return end
   local st = getGoap(a)
   if #st.plan > 0 then return end
   local sk, isHero = getSkill(a)
@@ -986,9 +1002,10 @@ local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
 end
 
 ---------------------------------------------------------------- BEHAVIOR TREE (FAST TICK 0.05s)
-local function onFastTick()
+local function onFastTick(tmpl)
   local now = getTime()
   pollConfigHotkey()
+  if isPeacefulMission(tmpl) then return true end
 
   for a, expire in pairs(dodges) do
     if not game.agent_is_alive(a) or now >= expire then
@@ -1118,6 +1135,7 @@ end
 
 ---------------------------------------------------------------- TACTICAL TICK (0.20s)
 local function onTacticalTick(tmpl)
+  if isPeacefulMission(tmpl) then return true end
   local now = getTime()
   local pos, team, alive = {}, {}, {}
   for a in game.agentsIt() do
@@ -1220,7 +1238,7 @@ for i = 0, game.getNumTemplates() - 1 do
     resetBattleState()
     return true
   end)
-  game.addTrigger(i, CFG.fastTick, 0, 0, onFastTick)
+  game.addTrigger(i, CFG.fastTick, 0, 0, function() return onFastTick(i) end)
   game.addTrigger(i, CFG.tacticalTick, 0, 0, function() return onTacticalTick(i) end)
 end
 game.display_message("AI Enhancement: Active (Press Page Down in battle for Config)")
