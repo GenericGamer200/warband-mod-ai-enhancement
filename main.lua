@@ -99,7 +99,8 @@ local CFG = {
   dirAccuracy     = { 0.96, 0.98 },
   jitter          = 0.15,
   kickDodgeDist   = 1.65,
-  kickDodgeMs     = 350,
+  kickDodgeMs     = 220,
+  kickDodgeCdMs   = 2400, -- cooldown per bot so they don't spam-retreat
 
   enableKick      = true,
   enableFeint     = true,
@@ -147,6 +148,9 @@ local _diag = {
   sideDodges  = 0,
   nudges      = 0,
   standoffs   = 0,
+  steers      = 0,
+  steerBad    = 0,
+  steerSamples = 0,
   firstLogged = {},
 }
 
@@ -163,6 +167,9 @@ local function diagReset()
   _diag.sideDodges  = 0
   _diag.nudges      = 0
   _diag.standoffs   = 0
+  _diag.steers      = 0
+  _diag.steerBad    = 0
+  _diag.steerSamples = 0
   _diag.firstLogged = {}
 end
 
@@ -179,10 +186,11 @@ local function diagFlush(now)
   if (now - _diag.lastFlushMs) < CFG.diagIntervalMs then return end
   _diag.lastFlushMs = now
   safeLog(string.format(
-    "[AI-ENH][STATS] fast=%d tac=%d bots=%d | blk=%d kick=%d(fail=%d) kDodge=%d feint=%d sDodge=%d nudge=%d standoff=%d",
+    "[AI-ENH][STATS] fast=%d tac=%d bots=%d | blk=%d kick=%d(fail=%d) kDodge=%d feint=%d sDodge=%d nudge=%d standoff=%d steer=%d steerBad=%d",
     _diag.fastTicks, _diag.tacTicks, _diag.aliveBots,
     _diag.blocks, _diag.kicks, _diag.kickFail, _diag.kickDodges,
-    _diag.feints, _diag.sideDodges, _diag.nudges, _diag.standoffs
+    _diag.feints, _diag.sideDodges, _diag.nudges, _diag.standoffs,
+    _diag.steers, _diag.steerBad
   ))
   _diag.fastTicks  = 0
   _diag.tacTicks   = 0
@@ -194,6 +202,8 @@ local function diagFlush(now)
   _diag.sideDodges = 0
   _diag.nudges     = 0
   _diag.standoffs  = 0
+  _diag.steers     = 0
+  _diag.steerBad   = 0
 end
 
 ---------------------------------------------------------------- ON-SCREEN MESSAGE HELPER (IN-GAME)
@@ -473,7 +483,7 @@ local nudging          = {}
 local dodges           = {}
 local pendingBlk       = {}
 local blockStart       = {}
-local goapState        = {}
+local planState        = {}
 local steering         = {}
 local stuckSide        = {}
 local lastMovingMs     = {}
@@ -487,7 +497,7 @@ local function resetBattleState()
   dodges           = {}
   pendingBlk       = {}
   blockStart       = {}
-  goapState        = {}
+  planState        = {}
   steering         = {}
   stuckSide        = {}
   lastMovingMs     = {}
@@ -498,11 +508,12 @@ local function resetBattleState()
   missionAnnounced = false
   diagReset()
 end
-local function getGoap(a)
-  local st = goapState[a]
+
+local function getPlan(a)
+  local st = planState[a]
   if not st then
-    st = { goal = "PressAttack", plan = {}, cdKick = 0, cdFeint = 0, cdDodge = 0 }
-    goapState[a] = st
+    st = { goal = "PressAttack", plan = {}, cdKick = 0, cdFeint = 0, cdDodge = 0, cdKickDodge = 0 }
+    planState[a] = st
   end
   return st
 end
@@ -569,6 +580,19 @@ local function updateStandoffWatchdog(tmpl, alive, pos, team, now)
   lastAliveCnt = count
   if (now - lastKillMs) < (CFG.standoffSec * 1000) then return end
   if (now - lastWatchMs) < 3000 then return end
+
+  for i = 1, #alive do
+    local a = alive[i]
+    local t = game.agent_ai_get_look_target(0, a)
+    if t and t >= 0 and pos[t] and team[t] ~= team[a] then
+      local dx = pos[a][1] - pos[t][1]
+      local dy = pos[a][2] - pos[t][2]
+      if (dx * dx + dy * dy) <= 64.0 then
+        lastKillMs = now
+        return
+      end
+    end
+  end
 
   local sumX, sumY, cnt = {}, {}, {}
   for _, a in ipairs(alive) do
@@ -668,11 +692,26 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
               sidestep = stuckSide[a] * 3.0
             end
             if neighbors > 0 or sidestep ~= 0 then
-              local wx = ax + ux * 5.0 + sepX * 2.5 + rx * sidestep
-              local wy = ay + uy * 5.0 + sepY * 2.5 + ry * sidestep
-              game.init_position(2)
-              game.preg[2].o.x = wx
-              game.preg[2].o.y = wy
+              local lat = (sepX * rx + sepY * ry) * 2.0 + sidestep
+              local wx = ax + ux * 5.0 + rx * lat
+              local wy = ay + uy * 5.0 + ry * lat
+              game.agent_get_position(2, a) -- fills the REAL register 2 with the bot's own position
+              local p = game.preg[2]        -- take a copy
+              p.o.x = wx
+              p.o.y = wy
+              game.preg[2] = p -- write it back
+              -- diagnostics: prove the destination really is where we computed it (not the origin / spawn)
+              local chk = game.preg[2].o
+              if math.abs(chk.x - wx) > 0.1 or math.abs(chk.y - wy) > 0.1 then
+                _diag.steerBad = _diag.steerBad + 1
+                diagEvent("steer_bad", string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk.y))
+              end
+              _diag.steers = _diag.steers + 1
+              if _diag.steerSamples < 6 then
+                _diag.steerSamples = _diag.steerSamples + 1
+                safeLog(string.format("[AI-ENH][STEER] agent=%d at=(%.1f,%.1f) dest=(%.1f,%.1f) enemy=(%.1f,%.1f) enemyDist=%.1f",
+                  a, ax, ay, wx, wy, pos[t][1], pos[t][2], d))
+              end
               game.agent_set_scripted_destination(a, 2, 1, 0)
               steering[a] = now + 450
             end
@@ -692,7 +731,7 @@ end
 ---------------------------------------------------------------- UTILITY AI & ACTION PLANNER
 local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   if game.agent_is_alarmed and not game.agent_is_alarmed(a) then return end
-  local st = getGoap(a)
+  local st = getPlan(a)
   if #st.plan > 0 then return end
   local sk, isHero = getSkill(a)
   local isElite = isHero or (sk >= CFG.eliteMinSkill)
@@ -758,8 +797,17 @@ local function onFastTick(tmpl)
   if not CFG.enabled or isPeacefulMission(tmpl) then return true end
   local now = getTime()
   _diag.fastTicks = _diag.fastTicks + 1
-  for a, expire in pairs(dodges) do
-    if not isAlive(a) or now >= expire then
+  for a, dInfo in pairs(dodges) do
+    local stopNow = (not isAlive(a)) or (now >= dInfo.expire)
+    if not stopNow and dInfo.sx and dInfo.sy then
+      game.agent_get_position(1, a)
+      local cur = game.preg[1].o
+      local dx, dy = cur.x - dInfo.sx, cur.y - dInfo.sy
+      if (dx * dx + dy * dy) >= 0.42 or (dInfo.isKickDodge and dInfo.target and not isKicking(dInfo.target)) then
+        stopNow = true
+      end
+    end
+    if stopNow then
       if isAlive(a) and not nudging[a] then
         game.agent_clear_scripted_mode(a)
         game.agent_force_rethink(a)
@@ -782,11 +830,11 @@ local function onFastTick(tmpl)
         pendingBlk[a] = nil
         e = nil
       end
-      local stA = goapState[a]
+      local stA = planState[a]
       local aLocked = stA and stA.plan[1] and stA.plan[1].act == "KickLock"
       if not e and (atk == 1 or atk == 2) and not aLocked then
         local def = game.agent_ai_get_look_target(0, a)
-        local stD = def and goapState[def]
+        local stD = def and planState[def]
         local dLocked = stD and stD.plan[1] and stD.plan[1].act == "KickLock"
         if def and def >= 0 and isFootBot(def) and not nudging[def] and not dodges[def] and not dLocked then
           if game.agent_get_team(0, a) ~= game.agent_get_team(0, def) then
@@ -821,15 +869,25 @@ local function onFastTick(tmpl)
           if game.agent_get_team(0, a) ~= game.agent_get_team(0, target) then
             local sk = getSkill(a)
             local dist = getDist(a, target)
-            if dist <= CFG.kickDodgeDist and isKicking(target) and not dodges[a] then
+            local stBot = getPlan(a)
+            if dist <= CFG.kickDodgeDist and isKicking(target) and not dodges[a] and now >= stBot.cdKickDodge then
               if math.random() < (0.35 + 0.65 * sk) then
-                if stA then stA.plan = {} end
+                stBot.plan = {}
+                stBot.cdKickDodge = now + CFG.kickDodgeCdMs
                 game.agent_get_position(3, a)
-                local side = (math.random() < 0.5) and 50 or -50
+                local startPos = game.preg[3].o
+                local sx, sy = startPos.x, startPos.y
+                local side = (math.random() < 0.5) and 85 or -85
                 game.position_move_x(3, side)
-                game.position_move_y(3, -140)
+                game.position_move_y(3, -35)
                 game.agent_set_scripted_destination(a, 3, 1, 0)
-                dodges[a] = now + CFG.kickDodgeMs
+                dodges[a] = {
+                  expire      = now + CFG.kickDodgeMs,
+                  sx          = sx,
+                  sy          = sy,
+                  target      = target,
+                  isKickDodge = true,
+                }
                 _diag.kickDodges = _diag.kickDodges + 1
                 diagEvent("kick_dodge", string.format("First KICK DODGE by agent=%d vs target=%d", a, target))
               end
@@ -880,10 +938,18 @@ local function onFastTick(tmpl)
               elseif step.act == "SideDodge" then
                 if not dodges[a] then
                   game.agent_get_position(3, a)
+                  local startPos = game.preg[3].o
+                  local sx, sy = startPos.x, startPos.y
                   game.position_move_x(3, step.side)
-                  game.position_move_y(3, -40)
+                  game.position_move_y(3, 0)
                   game.agent_set_scripted_destination(a, 3, 1, 0)
-                  dodges[a] = step.untilMs
+                  dodges[a] = {
+                    expire      = step.untilMs,
+                    sx          = sx,
+                    sy          = sy,
+                    target      = target,
+                    isKickDodge = false,
+                  }
                   _diag.sideDodges = _diag.sideDodges + 1
                   diagEvent("side_dodge", string.format("First SIDE DODGE executed by agent=%d side=%d", a, step.side))
                 end
