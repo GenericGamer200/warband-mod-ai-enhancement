@@ -14,7 +14,6 @@ from tkinter import filedialog, messagebox, ttk
 
 FILES_TO_INSTALL = ("main.lua",)
 FOLDERS_TO_INSTALL = ("msfiles",)
-OPTIONAL_MOD_FILES = ("ai_user_cfg.lua",)
 
 COMMON_MODULES_PATHS = [
     r"C:\Program Files (x86)\Steam\steamapps\common\MountBlade Warband\Modules",
@@ -58,13 +57,12 @@ class InstallerApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("AI Enhancement Installer (WSE2)")
-        self.geometry("540x295")
+        self.geometry("540x270")
         self.resizable(False, False)
 
         self.modules_dir_var = tk.StringVar()
         self.module_var = tk.StringVar()
         self.backup_var = tk.BooleanVar(value=True)
-        self.remove_cfg_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Ready to install.")
 
         self._build_ui()
@@ -120,13 +118,7 @@ class InstallerApp(tk.Tk):
             self,
             text="Backup existing main.lua / msfiles (.bak) before overwriting",
             variable=self.backup_var,
-        ).pack(anchor="w", padx=14, pady=(4, 0))
-
-        ttk.Checkbutton(
-            self,
-            text="Also delete ai_user_cfg.lua when removing the mod",
-            variable=self.remove_cfg_var,
-        ).pack(anchor="w", padx=14, pady=(2, 4))
+        ).pack(anchor="w", padx=14, pady=(6, 4))
 
         # Status & buttons
         btn_frame = ttk.Frame(self)
@@ -279,13 +271,8 @@ class InstallerApp(tk.Tk):
             return
 
         present_files, present_folders = self._detect_installed_items(target_lua_dir)
-        cfg_targets = [
-            target_lua_dir / f
-            for f in OPTIONAL_MOD_FILES
-            if (target_lua_dir / f).is_file()
-        ]
 
-        if not present_files and not present_folders and not cfg_targets:
+        if not present_files and not present_folders:
             messagebox.showinfo("Nothing to Remove", "Mod files were not found.")
             self._sync_module_state()
             return
@@ -296,10 +283,6 @@ class InstallerApp(tk.Tk):
         if present_folders:
             confirm_lines.append(
                 "Folders: " + ", ".join(f"{d}\\" for d in present_folders)
-            )
-        if self.remove_cfg_var.get() and cfg_targets:
-            confirm_lines.append(
-                "Config: " + ", ".join(p.name for p in cfg_targets)
             )
 
         if not messagebox.askyesno("Confirm Removal", "\n".join(confirm_lines)):
@@ -317,11 +300,6 @@ class InstallerApp(tk.Tk):
                 shutil.rmtree(d)
                 removed.append(f"{foldername}\\")
 
-            if self.remove_cfg_var.get():
-                for p in cfg_targets:
-                    p.unlink()
-                    removed.append(p.name)
-
             # Clean up lua/ only if nothing remains inside it
             if target_lua_dir.is_dir() and not any(target_lua_dir.iterdir()):
                 target_lua_dir.rmdir()
@@ -333,7 +311,7 @@ class InstallerApp(tk.Tk):
         self._sync_module_state()
         messagebox.showinfo(
             "Removed",
-            "Removed from " + f"{mod_name}\\lua\\:\n" + "\n".join(removed),
+            f"Removed from {mod_name}\\lua\\:\n" + "\n".join(removed),
         )
 
 
