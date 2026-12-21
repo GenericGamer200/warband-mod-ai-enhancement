@@ -1,10 +1,9 @@
 -- main.lua
 -- AI Enhancement: Utility AI + Action Sequences + Behavior Tree + Gang-Up Limiter
 --                 + O(N) Spatial Grid + Anti-Standoff Watchdog
--- Headless diagnostic build for WSE2 (no gui.lua required — edit CFG below directly)
+-- Standalone build for WSE2 (no msfiles or gui.lua required)
 
 ---------------------------------------------------------------- WSE2 SAFETY SHIMS
--- Prevents "arg 1 must have type LUA_TNUMBER|LUA_WSE_POS but is boolean"
 if type(game) == "table" and type(game.agentsIt) == "function" then
   local orig_agentsIt = game.agentsIt
   game.agentsIt = function(a, b, c)
@@ -25,56 +24,73 @@ local function safeLog(msg)
   end
 end
 
--- Safe replacement for agent_is_human (avoids "undefined module system operation: 'agent_is_human'")
-local _agentIsHumanOk = nil
-local function isHuman(a)
-  if _agentIsHumanOk == nil and type(game) == "table" and type(game.agent_is_human) == "function" then
-    local ok, res = pcall(game.agent_is_human, a)
-    if ok then
-      _agentIsHumanOk = true
-      safeLog("[AI-ENH] isHuman mode: native game.agent_is_human")
-      return res == true or res == 1
-    else
-      _agentIsHumanOk = false
-      safeLog("[AI-ENH] isHuman mode: fallback (agent_get_troop_id >= 0). Reason: " .. tostring(res))
-    end
-  elseif _agentIsHumanOk == true then
-    return game.agent_is_human(a)
+-- Extract numeric agent ID from WSE2 Agent userdata or number
+local function getAgentId(ag)
+  if type(ag) == "number" then return ag end
+  if ag ~= nil then
+    if type(ag.getId) == "function" then return ag:getId() end
+    if type(ag.id) == "number" then return ag.id end
+    if type(ag.no) == "number" then return ag.no end
   end
-  -- Fallback: in Warband, horses return troop_id < 0
+  return nil
+end
+
+-- Safe human check (handles both WSE2 Agent userdata and numeric agent IDs)
+local function isHuman(a, ag)
+  if type(ag) ~= "number" and ag ~= nil and type(ag.isHuman) == "function" then
+    return ag:isHuman() == true
+  end
+  if type(game) == "table" and type(game.agent_is_human) == "function" then
+    local ok, res = pcall(game.agent_is_human, a)
+    if ok then return res == true or res == 1 end
+  end
+  -- Fallback: check troop ID (1-arg or 2-arg WSE2 signature)
   if type(game) == "table" and type(game.agent_get_troop_id) == "function" then
-    local ok, tid = pcall(game.agent_get_troop_id, 0, a)
-    return ok and type(tid) == "number" and tid >= 0
+    local ok1, tid1 = pcall(game.agent_get_troop_id, a)
+    if ok1 and type(tid1) == "number" and tid1 >= 0 then return true end
+    local ok2, tid2 = pcall(game.agent_get_troop_id, 0, a)
+    if ok2 and type(tid2) == "number" and tid2 >= 0 then return true end
+  end
+  return false
+end
+
+-- Safe alive check (handles both WSE2 Agent userdata and numeric agent IDs)
+local function isAlive(a, ag)
+  if type(ag) ~= "number" and ag ~= nil and type(ag.isAlive) == "function" then
+    return ag:isAlive() == true
+  end
+  if type(game) == "table" and type(game.agent_is_alive) == "function" then
+    local ok, res = pcall(game.agent_is_alive, a)
+    if ok then return res == true or res == 1 end
+  end
+  -- Fallback: check hit points
+  if type(game) == "table" and type(game.store_agent_hit_points) == "function" then
+    local ok, hp = pcall(game.store_agent_hit_points, 0, a, 0)
+    if ok and type(hp) == "number" then return hp > 0 end
   end
   return false
 end
 
 ---------------------------------------------------------------- CONFIG (EDIT HERE)
 local CFG = {
-  -- Master toggle & diagnostic logging (writes to rgl_log.txt)
   enabled         = true,
   debug_messages  = true,
-  diagIntervalMs  = 5000, -- summary log interval in ms
+  diagIntervalMs  = 5000,
 
-  -- Trigger intervals
   fastTick        = 0.05, -- 20 Hz: BT reflexes (block, kick dodge, action-sequence execution)
   tacticalTick    = 0.20, -- 5 Hz: Gang-up limiter + Utility AI + steering + standoff watchdog
 
-  -- 0. Elite threshold for feints & sidestep dodges
   eliteMinSkill   = 0.40,
 
-  -- 1. Gang-up limiter
   reach           = 3.5,
   cap             = 3,
   searchDist      = 10.0,
   nudgeMs         = 800,
 
-  -- 2. Troop stats -> skill (0.0 .. 1.0) — dynamically auto-calibrated on first battle
   profRef         = 200,
   levelRef        = 40,
   profWeight      = 0.75,
 
-  -- 3. Behavior Tree Defense (block scaling + Kick Avoidance)
   blockReach      = 2.6,
   blockMs         = 400,
   reactChance     = { 0.80, 0.97 },
@@ -84,7 +100,6 @@ local CFG = {
   kickDodgeDist   = 1.65,
   kickDodgeMs     = 350,
 
-  -- 4. Utility AI Offense (explicit booleans + real cooldowns)
   enableKick      = true,
   enableFeint     = true,
   enableSideDodge = true,
@@ -97,7 +112,6 @@ local CFG = {
   sideDodgeMs     = 350,
   sideDodgeCdMs   = 2600,
 
-  -- 5. Open-field approach steering (breaks conga lines & avoids getting stuck)
   steerEnabled    = true,
   steerMinDist    = 4.5,
   steerMaxDist    = 35.0,
@@ -105,7 +119,6 @@ local CFG = {
   unstuckSpeed    = 0.6,
   advanceGraceMs  = 1800,
 
-  -- 6. Anti-Standoff Watchdog (breaks FormAI/PBOD endless stand bug via team orders)
   antiStandoff    = true,
   standoffSec     = 18,
   standoffMinDist = 12.0,
@@ -182,72 +195,33 @@ local function diagFlush(now)
   _diag.standoffs  = 0
 end
 
----------------------------------------------------------------- ON-SCREEN MESSAGE HELPER (DIAGNOSTIC)
-local _detectedMsgMode = nil
-local _msgDiagDone = false
-local MSG_MODES = {
-  "game_sreg_display_message",
-  "game_display_log_message",
-  "global_display_message",
-  "game_display_message_str",
-}
-
-local function tryMsgMode(mode, text, color)
-  local s = tostring(text or "")
-  local col = color or 0xFF55FF55
-
-  if mode == "game_sreg_display_message" then
-    if type(game) ~= "table" or game.sreg == nil or type(game.display_message) ~= "function" then
-      return false, "sreg=" .. type(game and game.sreg) .. " dm=" .. type(game and game.display_message)
-    end
-    local okSet, errSet = pcall(function() game.sreg[0] = s end)
-    if not okSet then
-      okSet, errSet = pcall(game.sreg, 0, s)
-    end
-    if not okSet then return false, "sreg set failed: " .. tostring(errSet) end
-    local ok, err = pcall(game.display_message, 0, col)
-    if not ok then ok, err = pcall(game.display_message, 0) end
-    return ok, err
-  elseif mode == "global_display_message" then
-    if type(display_message) ~= "function" then
-      return false, "not a function (" .. type(display_message) .. ")"
-    end
-    local ok, err = pcall(display_message, s, col)
-    if not ok then ok, err = pcall(display_message, s) end
-    return ok, err
-  elseif mode == "game_display_message_str" then
-    if type(game) ~= "table" or type(game.display_message) ~= "function" then
-      return false, "not a function (" .. type(game and game.display_message) .. ")"
-    end
-    local ok, err = pcall(game.display_message, s, col)
-    if not ok then ok, err = pcall(game.display_message, s) end
-    return ok, err
-  end
-
-  return false, "unknown mode"
-end
-
+---------------------------------------------------------------- ON-SCREEN MESSAGE HELPER (IN-GAME)
 local function showMsg(text, color)
   local s = tostring(text or "")
-  if _detectedMsgMode then
-    if tryMsgMode(_detectedMsgMode, s, color) then return true end
-    _detectedMsgMode = nil
+  local col = color or 0x55FF55
+  if type(game) == "table" and type(game.display_message) == "function" then
+    local ok, err = pcall(game.display_message, s, col)
+    if ok then return true end
+    safeLog("[AI-ENH][MSG-ERR] game.display_message(s, col): " .. tostring(err))
+    ok, err = pcall(game.display_message, s)
+    if ok then return true end
+    safeLog("[AI-ENH][MSG-ERR] game.display_message(s): " .. tostring(err))
   end
-
-  local errs = {}
-  for _, mode in ipairs(MSG_MODES) do
-    local ok, err = tryMsgMode(mode, s, color)
-    if ok then
-      _detectedMsgMode = mode
-      safeLog("[AI-ENH][MSG] Binding detected: " .. mode)
-      return true
-    end
-    errs[#errs + 1] = mode .. ": " .. tostring(err)
+  if type(display_message) == "function" then
+    local ok, err = pcall(display_message, s, col)
+    if ok then return true end
+    safeLog("[AI-ENH][MSG-ERR] display_message(s, col): " .. tostring(err))
+    ok, err = pcall(display_message, s)
+    if ok then return true end
+    safeLog("[AI-ENH][MSG-ERR] display_message(s): " .. tostring(err))
   end
-
-  if not _msgDiagDone then
-    _msgDiagDone = true
-    safeLog("[AI-ENH][MSG] All msg modes failed -> " .. table.concat(errs, " | "))
+  if type(game) == "table" and type(game.display_log_message) == "function" then
+    local ok, err = pcall(game.display_log_message, s, col)
+    if ok then return true end
+    safeLog("[AI-ENH][MSG-ERR] game.display_log_message(s, col): " .. tostring(err))
+    ok, err = pcall(game.display_log_message, s)
+    if ok then return true end
+    safeLog("[AI-ENH][MSG-ERR] game.display_log_message(s): " .. tostring(err))
   end
   safeLog("[AI-ENH][MSG] " .. s)
   return false
@@ -286,22 +260,9 @@ local function getCandidatePaths(relPath)
     end
   end
 
-  local luaStripped = relPath:match("^lua/(.+)$")
-  if luaStripped then
-    add(luaStripped)
-  else
-    add("../" .. relPath)
-    add("..\\" .. relPath:gsub("/", "\\"))
-  end
-
   if RESOLVED_MOD_PATH ~= "" then
-    if RESOLVED_MOD_PATH == ".." then
-      add("../" .. relPath)
-      add("..\\" .. relPath:gsub("/", "\\"))
-    else
-      add(RESOLVED_MOD_PATH .. "/" .. relPath)
-      add((RESOLVED_MOD_PATH .. "/" .. relPath):gsub("/", "\\"))
-    end
+    add(RESOLVED_MOD_PATH .. "/" .. relPath)
+    add((RESOLVED_MOD_PATH .. "/" .. relPath):gsub("/", "\\"))
   end
 
   local absBases = {
@@ -322,6 +283,7 @@ local function getCandidatePaths(relPath)
     "Modules/" .. MOD_NAME,
     "./Modules/" .. MOD_NAME,
     "../Modules/" .. MOD_NAME,
+    "..",
   }
   for _, b in ipairs(relBases) do
     if b and b ~= "" then
@@ -342,17 +304,10 @@ local function openModFile(relPath, mode)
     local f, err = io.open(p, mode)
     if f then
       local normalized = p:gsub("\\", "/")
-      if normalized == "../" .. relPath then
-        if RESOLVED_MOD_PATH == "" then
-          RESOLVED_MOD_PATH = ".."
-          safeLog("[AI-ENH] Auto-resolved module path: .. (relative to lua/)")
-        end
-      else
-        local base = normalized:sub(1, -(#relPath + 2))
-        if base ~= "" and base ~= RESOLVED_MOD_PATH then
-          RESOLVED_MOD_PATH = base
-          safeLog("[AI-ENH] Auto-resolved module path: " .. RESOLVED_MOD_PATH)
-        end
+      local base = normalized:sub(1, -(#relPath + 2))
+      if base ~= "" and base ~= RESOLVED_MOD_PATH then
+        RESOLVED_MOD_PATH = base
+        safeLog("[AI-ENH] Auto-resolved module path: " .. RESOLVED_MOD_PATH)
       end
       return f, p
     end
@@ -379,16 +334,6 @@ do
   end
 end
 
----------------------------------------------------------------- STARTUP API PROBE
-safeLog(string.format(
-  "[AI-ENH][API] agent_kick=%s | agent_is_human=%s | agent_set_defend_action=%s | agent_set_attack_action=%s | agent_set_scripted_destination=%s",
-  type(game and game.agent_kick),
-  type(game and game.agent_is_human),
-  type(game and game.agent_set_defend_action),
-  type(game and game.agent_set_attack_action),
-  type(game and game.agent_set_scripted_destination)
-))
-
 ---------------------------------------------------------------- AUTO-DETECT KICK ANIMS
 local KICK_ANIMS = {}
 local kickAnimCount = 0
@@ -397,7 +342,7 @@ do
   if f then
     local idx = -1
     for line in f:lines() do
-      local name = line:match("^([%w_]+)%s+%d+%s+%d+")
+      local name = line:match("^%s*([%w_]+)%s+%d+")
       if name then
         idx = idx + 1
         if name == "kick_right_leg" or name == "kick_left_leg" then
@@ -419,7 +364,7 @@ local function autoCalibrateStats(aliveAgents)
   local maxProf, maxLvl = 180, 35
   for _, a in ipairs(aliveAgents) do
     local troop = game.agent_get_troop_id(0, a)
-    if not game.troop_is_hero(troop) then
+    if troop and troop >= 0 and not game.troop_is_hero(troop) then
       local p1 = game.store_proficiency_level(0, troop, 0) or 0
       local p2 = game.store_proficiency_level(0, troop, 1) or 0
       local p3 = game.store_proficiency_level(0, troop, 2) or 0
@@ -518,7 +463,7 @@ local function getDist(a, b)
   return math.sqrt(dx * dx + dy * dy)
 end
 local function isFootBot(a)
-  return isHuman(a) and game.agent_is_alive(a)
+  return isHuman(a) and isAlive(a)
       and game.agent_is_non_player(a) and (game.agent_get_horse(0, a) or -1) < 0
 end
 
@@ -536,7 +481,6 @@ local lastAliveCnt     = 0
 local lastKillMs       = 0
 local lastWatchMs      = 0
 local missionAnnounced = false
-
 local function resetBattleState()
   nudging          = {}
   dodges           = {}
@@ -553,7 +497,6 @@ local function resetBattleState()
   missionAnnounced = false
   diagReset()
 end
-
 local function getGoap(a)
   local st = goapState[a]
   if not st then
@@ -609,7 +552,7 @@ local function getPlayerTeam()
   if game.get_player_agent_no then
     game.get_player_agent_no(0)
     local p = game.reg[0]
-    if p and p >= 0 and (not game.agent_is_active or game.agent_is_active(p)) and game.agent_is_alive(p) then
+    if p and p >= 0 and (not game.agent_is_active or game.agent_is_active(p)) and isAlive(p) then
       return game.agent_get_team(0, p)
     end
   end
@@ -783,7 +726,8 @@ local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
       { act = "Slash",    dir = slashDir },
     }
     st.cdKick = now + CFG.kickCooldownMs
-    diagEvent("plan_kick", string.format("Planned BreakTurtle (Kick) agent=%d target=%d dist=%.2f score=%.2f", a, target, dist, bestScore))
+    diagEvent("plan_kick",
+      string.format("Planned BreakTurtle (Kick) agent=%d target=%d dist=%.2f score=%.2f", a, target, dist, bestScore))
   elseif bestGoal == "BaitAndCounter" then
     local slashDir = (math.random() < 0.5) and 1 or 2
     st.plan = {
@@ -795,11 +739,12 @@ local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   elseif bestGoal == "EvadeAndReposition" then
     local side = (math.random() < 0.5) and CFG.sideDodgeDist or -CFG.sideDodgeDist
     st.plan = {
-      { act = "SideDodge", side = side, untilMs = now + CFG.sideDodgeMs },
+      { act = "SideDodge", side = side,            untilMs = now + CFG.sideDodgeMs },
       { act = "Guard",     dir = math.random(0, 3) },
     }
     st.cdDodge = now + CFG.sideDodgeCdMs
-    diagEvent("plan_evade", string.format("Planned EvadeAndReposition (SideDodge) agent=%d target=%d dist=%.2f", a, target, dist))
+    diagEvent("plan_evade",
+      string.format("Planned EvadeAndReposition (SideDodge) agent=%d target=%d dist=%.2f", a, target, dist))
   end
 end
 
@@ -809,16 +754,17 @@ local function onFastTick(tmpl)
   local now = getTime()
   _diag.fastTicks = _diag.fastTicks + 1
   for a, expire in pairs(dodges) do
-    if not game.agent_is_alive(a) or now >= expire then
-      if game.agent_is_alive(a) and not nudging[a] then
+    if not isAlive(a) or now >= expire then
+      if isAlive(a) and not nudging[a] then
         game.agent_clear_scripted_mode(a)
         game.agent_force_rethink(a)
       end
       dodges[a] = nil
     end
   end
-  for a in game.agentsIt() do
-    if isHuman(a) and game.agent_is_alive(a) and (game.agent_get_horse(0, a) or -1) < 0 then
+  for ag in game.agentsIt() do
+    local a = getAgentId(ag)
+    if a and isHuman(a, ag) and isAlive(a, ag) and (game.agent_get_horse(0, a) or -1) < 0 then
       local atk = game.agent_get_attack_action(0, a)
       local defAct = game.agent_get_defend_action(0, a)
       if defAct ~= 0 then
@@ -866,7 +812,7 @@ local function onFastTick(tmpl)
       end
       if game.agent_is_non_player(a) and not nudging[a] then
         local target = game.agent_ai_get_look_target(0, a)
-        if target and target >= 0 and isHuman(target) and game.agent_is_alive(target) then
+        if target and target >= 0 and isHuman(target) and isAlive(target) then
           if game.agent_get_team(0, a) ~= game.agent_get_team(0, target) then
             local sk = getSkill(a)
             local dist = getDist(a, target)
@@ -892,14 +838,16 @@ local function onFastTick(tmpl)
                     local ok, err = pcall(game.agent_kick, a)
                     if ok then
                       _diag.kicks = _diag.kicks + 1
-                      diagEvent("kick_ok", string.format("First KICK executed by agent=%d vs target=%d dist=%.2f", a, target, dist))
+                      diagEvent("kick_ok",
+                        string.format("First KICK executed by agent=%d vs target=%d dist=%.2f", a, target, dist))
                     else
                       _diag.kickFail = _diag.kickFail + 1
                       diagEvent("kick_err", "game.agent_kick FAILED: " .. tostring(err))
                     end
                   else
                     _diag.kickFail = _diag.kickFail + 1
-                    diagEvent("kick_missing", "game.agent_kick is NOT available in this WSE2 build (" .. type(game.agent_kick) .. ")")
+                    diagEvent("kick_missing",
+                      "game.agent_kick is NOT available in this WSE2 build (" .. type(game.agent_kick) .. ")")
                   end
                 end
                 table.remove(stA.plan, 1)
@@ -955,8 +903,27 @@ local function onTacticalTick(tmpl)
   local now = getTime()
   _diag.tacTicks = _diag.tacTicks + 1
   local pos, team, alive = {}, {}, {}
-  for a in game.agentsIt() do
-    if isHuman(a) and game.agent_is_alive(a) and (game.agent_get_horse(0, a) or -1) < 0 then
+  if _diag.tacTicks == 5 then
+    local cnt = 0
+    for ag in game.agentsIt() do
+      cnt = cnt + 1
+      if cnt == 1 then
+        local a = getAgentId(ag)
+        safeLog(string.format(
+          "[AI-ENH][PROBE] type=%s id=%s human=%s alive=%s horse=%s",
+          type(ag),
+          tostring(a),
+          tostring(a and isHuman(a, ag)),
+          tostring(a and isAlive(a, ag)),
+          tostring(a and game.agent_get_horse(0, a))
+        ))
+      end
+    end
+    safeLog("[AI-ENH][PROBE] total agents yielded by agentsIt = " .. tostring(cnt))
+  end
+  for ag in game.agentsIt() do
+    local a = getAgentId(ag)
+    if a and isHuman(a, ag) and isAlive(a, ag) and (game.agent_get_horse(0, a) or -1) < 0 then
       game.agent_get_position(1, a)
       local o = game.preg[1].o
       pos[a] = { o.x, o.y }
@@ -1062,7 +1029,20 @@ for i = 0, game.getNumTemplates() - 1 do
   game.addTrigger(i, CFG.fastTick, 0, 0, function() return onFastTick(i) end)
   game.addTrigger(i, CFG.tacticalTick, 0, 0, function() return onTacticalTick(i) end)
 end
-
--- Startup confirmation log + message probe
 safeLog("[AI-ENH] Triggers registered across " .. tostring(game.getNumTemplates()) .. " mission templates.")
-showMsg("AI Enhancement: Loaded", 0xFF55FF55)
+for k, v in pairs(game) do
+  if tostring(k):lower():find("msg") or tostring(k):lower():find("message") then
+    safeLog("[AI-ENH][API] game." .. tostring(k) .. " = " .. type(v))
+  end
+end
+
+---------------------------------------------------------------- MAIN MENU ANNOUNCEMENT
+local mainMenuAnnounced = false
+if type(game) == "table" and type(game.hookScript) == "function" then
+  game.hookScript("wse_initial_window_start", function()
+    if not mainMenuAnnounced then
+      mainMenuAnnounced = true
+      showMsg("AI Enhancement: Loaded", 0x55FF55)
+    end
+  end)
+end
