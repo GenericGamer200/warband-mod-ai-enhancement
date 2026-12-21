@@ -1,6 +1,7 @@
 -- AI Enhancement: Utility AI + Action Sequences + Behavior Tree + Gang-Up Limiter
 --                 + O(N) Spatial Grid + Anti-Standoff Watchdog + Modern Native Popup GUI
 -- Portable drop-in build for WSE2 (recommended: latest WSE2 with agent_kick support)
+-- Fixed: robust module path resolution + reliable PgDn edge detection / debounce
 
 local CFG = {
   -- Trigger intervals
@@ -67,15 +68,28 @@ local function clamp01(x)
 end
 
 ---------------------------------------------------------------- UNIVERSAL AUTO-DETECT MOD DATA
--- 1. Active module path directly from Lua's script file path (normalized + multi-prefix auto-detect)
+-- Robust path resolution (handles relative, absolute, and common Steam install layouts)
 local src = debug.getinfo(1, "S").source or ""
-local RAW_MOD_PATH = src:match("^@?(.-)[/\\]lua[/\\][^/\\]+$") or ""
-local MOD_PATH = RAW_MOD_PATH:gsub("\\", "/"):gsub("/+$", "")
+src = src:gsub("^@", ""):gsub("\\", "/")
+
+local MOD_PATH = ""
+local patterns = {
+  "^(.-)/lua/[^/]+$",          -- .../ModuleName/lua/main.lua
+  "^(.-)/Lua/[^/]+$",
+  "^(.-)/[^/]+%.lua$",         -- fallback if script is not inside /lua/
+}
+for _, pat in ipairs(patterns) do
+  local m = src:match(pat)
+  if m and m ~= "" then
+    MOD_PATH = m
+    break
+  end
+end
+MOD_PATH = MOD_PATH:gsub("/+$", "")
 local RESOLVED_MOD_PATH = MOD_PATH
 
 local function getCandidatePaths(relPath)
-  local list = {}
-  local seen = {}
+  local list, seen = {}, {}
   local function add(p)
     if p and p ~= "" and not seen[p] then
       seen[p] = true
@@ -88,19 +102,18 @@ local function getCandidatePaths(relPath)
     add((RESOLVED_MOD_PATH .. "/" .. relPath):gsub("/", "\\"))
   end
 
-  if MOD_PATH ~= "" then
-    local bases = {
-      MOD_PATH,
-      "../" .. MOD_PATH,
-      "./" .. MOD_PATH,
-      "../../" .. MOD_PATH,
-      "C:/Program Files (x86)/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
-      "C:/Program Files/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
-    }
-    for _, b in ipairs(bases) do
-      local fwd = b .. "/" .. relPath
-      add(fwd)
-      add(fwd:gsub("/", "\\"))
+  local bases = {
+    MOD_PATH,
+    "./" .. MOD_PATH,
+    "../" .. MOD_PATH,
+    "Modules/" .. (MOD_PATH:match("([^/]+)$") or MOD_PATH),
+    "C:/Program Files (x86)/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
+    "C:/Program Files/Steam/steamapps/common/MountBlade Warband/" .. MOD_PATH,
+  }
+  for _, b in ipairs(bases) do
+    if b and b ~= "" then
+      add(b .. "/" .. relPath)
+      add((b .. "/" .. relPath):gsub("/", "\\"))
     end
   end
   return list
@@ -108,35 +121,35 @@ end
 
 local function openModFile(relPath, mode)
   mode = mode or "r"
-  local lastErr = "no module path"
+  local lastErr = "no path"
   for _, p in ipairs(getCandidatePaths(relPath)) do
     local f, err = io.open(p, mode)
     if f then
       local base = p:gsub("\\", "/"):sub(1, -(#relPath + 2))
       if base ~= "" and base ~= RESOLVED_MOD_PATH then
         RESOLVED_MOD_PATH = base
-        log_rgl("[AI-ENH] Auto-resolved module path prefix: " .. RESOLVED_MOD_PATH)
+        log_rgl("[AI-ENH] Auto-resolved module path: " .. RESOLVED_MOD_PATH)
       end
       return f, p
     end
     if err then lastErr = err end
   end
-  log_rgl(string.format("[AI-ENH] Failed to open '%s' (mode=%s): %s", relPath, mode, tostring(lastErr)))
+  log_rgl(string.format("[AI-ENH] Failed to open '%s' (%s): %s", relPath, mode, tostring(lastErr)))
   return nil, lastErr
 end
 
--- Probe module folder immediately so RESOLVED_MOD_PATH is locked in for all reads/writes
+-- Probe immediately so RESOLVED_MOD_PATH is locked
 do
-  local probe, probePath = openModFile("presentations.txt", "r")
+  local probe = openModFile("presentations.txt", "r")
   if probe then
     probe:close()
-    log_rgl("[AI-ENH] Active module path verified: " .. tostring(probePath))
+    log_rgl("[AI-ENH] Module path verified: " .. RESOLVED_MOD_PATH)
   else
-    log_rgl("[AI-ENH] Active module path (unverified): " .. (MOD_PATH ~= "" and MOD_PATH or "UNKNOWN"))
+    log_rgl("[AI-ENH] Module path still unverified: " .. (MOD_PATH ~= "" and MOD_PATH or "UNKNOWN"))
   end
 end
 
--- 2. Load saved player config if present (with migration for legacy 999999 ms toggles)
+-- 2. Load saved player config (with migration for legacy 999999 ms toggles)
 local USER_CFG_PATH = (RESOLVED_MOD_PATH ~= "") and (RESOLVED_MOD_PATH .. "/lua/ai_user_cfg.lua") or ""
 if MOD_PATH ~= "" then
   local loader = nil
@@ -172,7 +185,13 @@ if MOD_PATH ~= "" then
 end
 
 local function saveUserConfig()
-  if MOD_PATH == "" then return end
+  if RESOLVED_MOD_PATH == "" then return end
+  -- Ensure lua/ directory exists (Windows-friendly)
+  local luaDir = RESOLVED_MOD_PATH .. "/lua"
+  pcall(function()
+    os.execute('mkdir "' .. luaDir:gsub("/", "\\") .. '" 2>nul')
+  end)
+
   local f, usedPath = openModFile("lua/ai_user_cfg.lua", "w")
   if not f then return end
   USER_CFG_PATH = usedPath
@@ -208,11 +227,11 @@ if MOD_PATH ~= "" then
       end
     end
     f:close()
-    log_rgl("[AI-ENH] Auto-loaded kick anims from " .. MOD_PATH .. "/actions.txt")
+    log_rgl("[AI-ENH] Auto-loaded kick anims from actions.txt")
   end
 end
 
--- 4. Universal scored PBOD / FormAI global variable detector (avoids non-toggle false positives)
+-- 4. Universal scored PBOD / FormAI global variable detector
 local EXCLUDE_WORDS = {
   "count", "num", "size", "width", "depth", "spacing", "dist",
   "timer", "time", "index", "idx", "pos", "slot", "limit", "max",
@@ -342,7 +361,7 @@ local KEY_ESC      = 0x01
 local aiMenuActive = false
 local ui           = {} -- stores overlay IDs while popup is open
 
--- Text helper: pass "@" quick-string so Warband renders text directly instead of blank str_no_string (0)
+-- Text helper: pass "@" quick-string so Warband renders text directly
 local function quickStr(text)
   return "@" .. tostring(text)
 end
@@ -416,7 +435,6 @@ end
 local function buildPopupUI()
   ui = {}
   -- Warband presentation space: 1000 x 750
-  -- Centered dark-slate modern card: X = 215..785 (w=570), Y = 85..665 (h=580)
   drawRect(211, 81, 578, 588, 0x3B82F6, 0xCC)  -- subtle blue accent border
   drawRect(215, 85, 570, 580, 0x0F172A, 0xF0)  -- dark slate card background
   drawRect(215, 602, 570, 63, 0x1E293B, 0xFF)  -- header bar
@@ -525,6 +543,8 @@ end
 -- Fallback text menu (only used if a mod lacks the required popup presentation/meshes)
 local fallbackOpen = false
 local fallbackIdx  = 1
+local lastPgDnMs   = 0   -- debounce timestamp
+
 local FALLBACK_ITEMS = {
   { name = "Low-Tier Block Rate",   get = function() return math.floor(CFG.reactChance[1]*100+0.5).."%" end, step = function(d) CFG.reactChance[1] = clamp01(CFG.reactChance[1]+d*0.05) end },
   { name = "Elite/Lord Block Rate", get = function() return math.floor(CFG.reactChance[2]*100+0.5).."%" end, step = function(d) CFG.reactChance[2] = clamp01(CFG.reactChance[2]+d*0.05) end },
@@ -536,6 +556,7 @@ local FALLBACK_ITEMS = {
   { name = "Line Spread Steering",  get = function() return CFG.steerEnabled and "ON" or "OFF" end,           step = function() CFG.steerEnabled = not CFG.steerEnabled end },
   { name = "Anti-Standoff Fix",     get = function() return CFG.antiStandoff and "ON" or "OFF" end,           step = function() CFG.antiStandoff = not CFG.antiStandoff end },
 }
+
 local function renderFallbackMenu()
   game.display_message("=== AI ENHANCEMENT CONFIG (Up/Down: Select | Left/Right: Edit | PgDn: Save) ===", 0xFFDD55)
   for i, item in ipairs(FALLBACK_ITEMS) do
@@ -545,26 +566,13 @@ local function renderFallbackMenu()
   end
 end
 
-local pgdnWasDown = false
-local function isKeyPressedEdge(key)
-  if game.key_clicked(key) then return true end
-  if key == KEY_PGDN and game.key_is_down then
-    local down = game.key_is_down(key)
-    local pressed = (down and not pgdnWasDown)
-    pgdnWasDown = down
-    return pressed
-  end
-  return false
-end
-
 local function pollConfigHotkey()
-  if HAS_POPUP_GUI then
-    -- Clear hijack flag if the player dismissed the popup with Esc
-    if aiMenuActive and game.key_clicked(KEY_ESC) then
-      aiMenuActive = false
-      return
-    end
-    if isKeyPressedEdge(KEY_PGDN) then
+  local now = getTime()
+
+  -- Page Down with debounce (ignore repeats for 350 ms)
+  if game.key_clicked(KEY_PGDN) and (now - lastPgDnMs) > 350 then
+    lastPgDnMs = now
+    if HAS_POPUP_GUI then
       if aiMenuActive then
         saveUserConfig()
         aiMenuActive = false
@@ -574,9 +582,7 @@ local function pollConfigHotkey()
         aiMenuActive = true
         game.start_presentation(HOST_PRSNT_ID)
       end
-    end
-  else
-    if isKeyPressedEdge(KEY_PGDN) then
+    else
       fallbackOpen = not fallbackOpen
       if fallbackOpen then
         renderFallbackMenu()
@@ -584,22 +590,31 @@ local function pollConfigHotkey()
         saveUserConfig()
         game.display_message("[AI Enhancement] Settings saved!", 0x55FF55)
       end
-      return
     end
-    if not fallbackOpen then return end
-    if game.key_clicked(KEY_UP) then
-      fallbackIdx = (fallbackIdx <= 1) and #FALLBACK_ITEMS or (fallbackIdx - 1)
-      renderFallbackMenu()
-    elseif game.key_clicked(KEY_DOWN) then
-      fallbackIdx = (fallbackIdx >= #FALLBACK_ITEMS) and 1 or (fallbackIdx + 1)
-      renderFallbackMenu()
-    elseif game.key_clicked(KEY_LEFT) then
-      FALLBACK_ITEMS[fallbackIdx].step(-1)
-      renderFallbackMenu()
-    elseif game.key_clicked(KEY_RIGHT) then
-      FALLBACK_ITEMS[fallbackIdx].step(1)
-      renderFallbackMenu()
-    end
+    return
+  end
+
+  -- Esc closes popup if open
+  if HAS_POPUP_GUI and aiMenuActive and game.key_clicked(KEY_ESC) then
+    aiMenuActive = false
+    game.presentation_set_duration(0)
+    return
+  end
+
+  if not fallbackOpen then return end
+
+  if game.key_clicked(KEY_UP) then
+    fallbackIdx = (fallbackIdx <= 1) and #FALLBACK_ITEMS or (fallbackIdx - 1)
+    renderFallbackMenu()
+  elseif game.key_clicked(KEY_DOWN) then
+    fallbackIdx = (fallbackIdx >= #FALLBACK_ITEMS) and 1 or (fallbackIdx + 1)
+    renderFallbackMenu()
+  elseif game.key_clicked(KEY_LEFT) then
+    FALLBACK_ITEMS[fallbackIdx].step(-1)
+    renderFallbackMenu()
+  elseif game.key_clicked(KEY_RIGHT) then
+    FALLBACK_ITEMS[fallbackIdx].step(1)
+    renderFallbackMenu()
   end
 end
 
@@ -890,7 +905,6 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
         local d = math.sqrt(dx * dx + dy * dy)
         if d > CFG.steerMinDist and d < CFG.steerMaxDist then
           -- Track whether this bot is actually advancing (moving or closing distance)
-          -- so bots intentionally standing still in Hold/Shieldwall don't twitch or drift
           game.agent_get_speed(1, a)
           local spd = math.sqrt((game.preg[1].o.x) ^ 2 + (game.preg[1].o.y) ^ 2)
 
