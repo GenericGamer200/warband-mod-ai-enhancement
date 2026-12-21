@@ -82,10 +82,11 @@ local CFG = {
 
   eliteMinSkill   = 0.40,
 
+  -- Gang-up limiter
   reach           = 3.5,
   cap             = 3,
-  searchDist      = 10.0,
-  nudgeMs         = 800,
+  searchDist      = 5.5,
+  nudgeMs         = 450,
 
   profRef         = 200,
   levelRef        = 40,
@@ -568,6 +569,7 @@ local function updateStandoffWatchdog(tmpl, alive, pos, team, now)
   lastAliveCnt = count
   if (now - lastKillMs) < (CFG.standoffSec * 1000) then return end
   if (now - lastWatchMs) < 3000 then return end
+
   local sumX, sumY, cnt = {}, {}, {}
   for _, a in ipairs(alive) do
     local t = team[a]
@@ -580,14 +582,17 @@ local function updateStandoffWatchdog(tmpl, alive, pos, team, now)
     if c > 0 then teams[#teams + 1] = t end
   end
   if #teams < 2 then return end
+
   local t1, t2 = teams[1], teams[2]
   local cx1, cy1 = sumX[t1] / cnt[t1], sumY[t1] / cnt[t1]
   local cx2, cy2 = sumX[t2] / cnt[t2], sumY[t2] / cnt[t2]
   local dx, dy = cx2 - cx1, cy2 - cy1
   local gap = math.sqrt(dx * dx + dy * dy)
+
   if gap <= CFG.standoffMaxDist then
     local playerTeam = getPlayerTeam()
-    local order = (gap <= CFG.standoffMinDist) and 3 or 7
+    -- Once armies are within 48m, ALWAYS issue Charge (3) so clashing lines never pull back to reform
+    local order = (gap <= 48.0) and 3 or 7
     if game.set_show_messages then game.set_show_messages(0) end
     for _, t in ipairs(teams) do
       if t ~= playerTeam then
@@ -1036,13 +1041,23 @@ for k, v in pairs(game) do
   end
 end
 
----------------------------------------------------------------- MAIN MENU ANNOUNCEMENT
-local mainMenuAnnounced = false
-if type(game) == "table" and type(game.hookScript) == "function" then
-  game.hookScript("wse_initial_window_start", function()
-    if not mainMenuAnnounced then
-      mainMenuAnnounced = true
-      showMsg("AI Enhancement: Loaded", 0x55FF55)
+---------------------------------------------------------------- MAIN MENU API CHECK (DEBUG ONLY)
+if CFG.debug_messages then
+  for k, v in pairs(_G) do
+    local low = tostring(k):lower()
+    if low:find("frame") or low:find("tick") or low:find("window") or low:find("menu") or low:find("hook") or low:find("prsnt") then
+      safeLog("[AI-ENH][G] " .. tostring(k) .. " = " .. type(v))
     end
-  end)
+  end
+  for k, v in pairs(game) do
+    local low = tostring(k):lower()
+    if low:find("frame") or low:find("tick") or low:find("window") or low:find("menu") or low:find("hook") or low:find("prsnt") or low:find("overlay") then
+      safeLog("[AI-ENH][GAME] game." .. tostring(k) .. " = " .. type(v))
+    end
+  end
+end
+
+---------------------------------------------------------------- MAIN MENU ANNOUNCEMENT
+if type(game) == "table" and type(game.display_message) == "function" then
+  pcall(game.display_message, "AI Enhancement: Loaded", 0x55FF55)
 end
