@@ -1,6 +1,7 @@
 -- main.lua
 -- AI Enhancement: Utility AI + Action Sequences + Combat BT + Gang-Up Limiter
 --                 + O(N) Spatial Grid + Commander BT Formation System
+--                 + Auto Team Relation Checker (Allied Lord Support)
 -- Standalone build for WSE2 (no msfiles or gui.lua required)
 
 ---------------------------------------------------------------- WSE2 SAFETY SHIMS
@@ -653,6 +654,36 @@ local function isPlayerConscious()
   return isAlive(p)
 end
 
+---------------------------------------------------------------- AUTO TEAM RELATION CHECKER (WITH CACHE)
+local teamRelationCache = {}
+
+local function areTeamsEnemies(t1, t2)
+  if t1 == nil or t2 == nil or t1 < 0 or t2 < 0 then return false end
+  if t1 == t2 then return false end
+
+  local key = (t1 < t2) and (t1 * 64 + t2) or (t2 * 64 + t1)
+  local cached = teamRelationCache[key]
+  if cached ~= nil then return cached end
+
+  local enemy = true
+  if type(game.teams_are_enemies) == "function" then
+    local ok, res = pcall(game.teams_are_enemies, t1, t2)
+    if ok then
+      enemy = (res == true or res == 1)
+    end
+  end
+
+  teamRelationCache[key] = enemy
+  return enemy
+end
+
+local function isTeamAllied(t, playerTeam)
+  if t == nil or t < 0 then return false end
+  if playerTeam == nil or playerTeam < 0 then return false end
+  if t == playerTeam then return true end
+  return not areTeamsEnemies(t, playerTeam)
+end
+
 ---------------------------------------------------------------- STATE TABLES & MISSION RESET
 local nudging          = {}
 local dodges           = {}
@@ -669,18 +700,19 @@ local missionAnnounced = false
 local cmdState         = {}
 
 local function resetBattleState()
-  nudging          = {}
-  dodges           = {}
-  pendingBlk       = {}
-  blockStart       = {}
-  planState        = {}
-  steering         = {}
-  stuckSide        = {}
-  lastMovingMs     = {}
-  lastTargetDist   = {}
-  missionAnnounced = false
-  cmdState         = {}
-  calibrated       = false -- Re-check each battle while keeping running-max CFG ceilings
+  nudging           = {}
+  dodges            = {}
+  pendingBlk        = {}
+  blockStart        = {}
+  planState         = {}
+  steering          = {}
+  stuckSide         = {}
+  lastMovingMs      = {}
+  lastTargetDist    = {}
+  missionAnnounced  = false
+  cmdState          = {}
+  teamRelationCache = {}
+  calibrated        = false -- Re-check each battle while keeping running-max CFG ceilings
   diagReset()
 end
 
@@ -888,10 +920,10 @@ local function issueTeamOrder(st, order, reason, now)
   return true
 end
 
-local function electCommander(st, teamAgents, isAllyTeam, now, reason)
+local function electCommander(st, teamAgents, isAllyTeam, isPlayerOwnTeam, now, reason)
   _diag.cmdElections = _diag.cmdElections + 1
   local playerAgent = getPlayerAgent()
-  local playerAlive = isAllyTeam and isPlayerConscious()
+  local playerAlive = isPlayerOwnTeam and isPlayerConscious()
   local playerScore = -1
   if playerAlive then
     local pTroop = game.agent_get_troop_id(0, playerAgent)
@@ -907,7 +939,7 @@ local function electCommander(st, teamAgents, isAllyTeam, now, reason)
       local troop = game.agent_get_troop_id(0, a)
       local score, intVal, tacVal = getCommandScore(troop)
       if isHeroTroop(troop) then
-        if isAllyTeam and isPlayerPartyCompanion(troop) then
+        if isPlayerOwnTeam and isPlayerPartyCompanion(troop) then
           companions[#companions + 1] = { a = a, troop = troop, score = score, intVal = intVal, tacVal = tacVal }
         elseif isTroopMarshal(troop) then
           marshals[#marshals + 1] = { a = a, troop = troop, score = score, intVal = intVal, tacVal = tacVal }
@@ -935,7 +967,7 @@ local function electCommander(st, teamAgents, isAllyTeam, now, reason)
   local chosen    = nil
   local role      = "NONE"
 
-  if isAllyTeam then
+  if isPlayerOwnTeam then
     -- 1. Marshal always leads first
     if #marshals > 0 then
       chosen = marshals[1]
@@ -997,7 +1029,7 @@ local function electCommander(st, teamAgents, isAllyTeam, now, reason)
       end
     end
   else
-    -- Enemy side: Marshal -> highest-stat lord -> highest-stat bot (once) -> CHARGE
+    -- Joined allied lord team or enemy team: Marshal -> highest-stat lord -> highest-stat bot (once) -> CHARGE
     if #marshals > 0 then
       chosen = marshals[1]
       role   = "MARSHAL"
@@ -1017,11 +1049,12 @@ local function electCommander(st, teamAgents, isAllyTeam, now, reason)
       st.yielded        = true
       if not st.chargeIssued then
         st.chargeIssued = true
-        issueTeamOrder(st, MORDR_CHARGE, "enemy_no_commanders_sergeant_spent", now)
+        issueTeamOrder(st, MORDR_CHARGE,
+          isAllyTeam and "ally_no_commanders_sergeant_spent" or "enemy_no_commanders_sergeant_spent", now)
       end
       cmdLog(string.format(
-        "ELECT team=%d (%s) ENEMY -> CHARGE_YIELD (sergeantUsed=%s)",
-        st.team, reason, tostring(st.sergeantUsed)
+        "ELECT team=%d (%s) %s -> CHARGE_YIELD (sergeantUsed=%s)",
+        st.team, reason, isAllyTeam and "ALLY" or "ENEMY", tostring(st.sergeantUsed)
       ))
       return
     end
@@ -1106,14 +1139,14 @@ local function buildBlackboard(st, myAgents, enemyAgents, pos, now)
   -- Track casualties to detect real stalemate vs active fighting
   local curMyCnt = #myAgents
   local curEnCnt = #enemyAgents
-  if st.lastMyCnt > 0 and (curMyCnt < st.lastMyCnt or curEnCnt < st.lastEnCnt) then
+  if st.lastMyCnt > 0 and (curMyCnt < st.lastMyCnt or curEnCnt < st.lastEnemyCnt) then
     st.lastCasualtyMs = now
   end
   if meleeContact then
     st.lastCasualtyMs = now
   end
-  st.lastMyCnt = curMyCnt
-  st.lastEnCnt = curEnCnt
+  st.lastMyCnt    = curMyCnt
+  st.lastEnemyCnt = curEnCnt
 
   local stalemateSec = (now - st.lastCasualtyMs) / 1000.0
   local underRangedPressure = (enemyRangedNear >= 3 and minGap > CFG.cmdMeleeCloseDist and stalemateSec >= 8.0)
@@ -1167,11 +1200,12 @@ local function updateCommanderBT(tmpl, alive, pos, team, now)
 
   for _, t in ipairs(teamIds) do
     local st = getOrInitCmdState(t, now)
-    local isAllyTeam = (t == playerTeam)
+    local isPlayerOwnTeam = (playerTeam >= 0 and t == playerTeam)
+    local isAllyTeam = isTeamAllied(t, playerTeam)
     local myAgents = byTeam[t]
     local enemyAgents = {}
     for _, ot in ipairs(teamIds) do
-      if ot ~= t then
+      if areTeamsEnemies(t, ot) then
         local ol = byTeam[ot]
         for i = 1, #ol do enemyAgents[#enemyAgents + 1] = ol[i] end
       end
@@ -1200,7 +1234,7 @@ local function updateCommanderBT(tmpl, alive, pos, team, now)
       end
 
       if needElection then
-        electCommander(st, myAgents, isAllyTeam, now, electReason)
+        electCommander(st, myAgents, isAllyTeam, isPlayerOwnTeam, now, electReason)
       end
 
       -- If commander is active AI (not player and not yielded), run INT-paced BT
@@ -1282,7 +1316,7 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
         stuckSide[a]      = nil
       else
         local t = game.agent_ai_get_look_target(0, a)
-        if t and t >= 0 and pos[t] and team[t] ~= tTeam then
+        if t and t >= 0 and pos[t] and areTeamsEnemies(tTeam, team[t]) then
           local ax, ay = pos[a][1], pos[a][2]
           local dx, dy = pos[t][1] - ax, pos[t][2] - ay
           local d = math.sqrt(dx * dx + dy * dy)
@@ -1301,7 +1335,7 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
               local sepX, sepY, neighbors = 0, 0, 0
               if isMoving then
                 forEachNearby(grid, ax, ay, function(other)
-                  if other ~= a and team[other] == tTeam then
+                  if other ~= a and not areTeamsEnemies(tTeam, team[other]) then
                     local adx, ady = ax - pos[other][1], ay - pos[other][2]
                     local adSq = adx * adx + ady * ady
                     if adSq > 0.0025 and adSq < sepDistSq then
@@ -1465,7 +1499,7 @@ local function onFastTick(tmpl)
         local stD = def and planState[def]
         local dLocked = stD and stD.plan[1] and stD.plan[1].act == "KickLock"
         if def and def >= 0 and isFootBot(def) and not nudging[def] and not dodges[def] and not dLocked then
-          if game.agent_get_team(0, a) ~= game.agent_get_team(0, def) then
+          if areTeamsEnemies(game.agent_get_team(0, a), game.agent_get_team(0, def)) then
             local dir = game.agent_get_action_dir(0, a)
             local dist = getDist(def, a)
             if dir >= 0 and dir <= 3 and dist <= CFG.blockReach then
@@ -1494,7 +1528,7 @@ local function onFastTick(tmpl)
       if game.agent_is_non_player(a) and not nudging[a] then
         local target = game.agent_ai_get_look_target(0, a)
         if target and target >= 0 and isHuman(target) and isAlive(target) then
-          if game.agent_get_team(0, a) ~= game.agent_get_team(0, target) then
+          if areTeamsEnemies(game.agent_get_team(0, a), game.agent_get_team(0, target)) then
             local sk = getSkill(a)
             local dist = getDist(a, target)
             local stBot = getPlan(a)
@@ -1644,7 +1678,7 @@ local function onTacticalTick(tmpl)
   local enemiesNear = {}
   for _, a in ipairs(alive) do
     local t = game.agent_ai_get_look_target(0, a)
-    if t and t >= 0 and pos[t] and team[t] ~= team[a] then
+    if t and t >= 0 and pos[t] and areTeamsEnemies(team[a], team[t]) then
       local d = dist(a, t)
       if d <= CFG.reach then
         attackersOn[t] = attackersOn[t] or {}
@@ -1674,7 +1708,7 @@ local function onTacticalTick(tmpl)
         if not nudging[a] and not dodges[a] and game.agent_is_non_player(a) and game.agent_get_attack_action(0, a) == 0 then
           local bestTarget, bestDist = nil, CFG.searchDist
           forEachNearby(grid, pos[a][1], pos[a][2], function(candidate)
-            if team[candidate] ~= team[a] and candidate ~= t then
+            if areTeamsEnemies(team[a], team[candidate]) and candidate ~= t then
               local count = attackersOn[candidate] and #attackersOn[candidate] or 0
               if count < CFG.cap then
                 local d = dist(a, candidate)
@@ -1700,7 +1734,7 @@ local function onTacticalTick(tmpl)
   for _, a in ipairs(alive) do
     if game.agent_is_non_player(a) and not nudging[a] and not dodges[a] then
       local t = game.agent_ai_get_look_target(0, a)
-      if t and t >= 0 and pos[t] and team[t] ~= team[a] then
+      if t and t >= 0 and pos[t] and areTeamsEnemies(team[a], team[t]) then
         local d = dist(a, t)
         if d <= 2.6 then
           evaluateUtilityAndPlan(a, t, d, enemiesNear[a] or 1, now)
@@ -1748,9 +1782,10 @@ safeLog(string.format(
   tostring(CFG.steerEnabled), tostring(CFG.cmdEnabled), tostring(CFG.cmdVerboseLog)
 ))
 safeLog(string.format(
-  "[AI-ENH][BOOT] APIs agentsIt=%s kick=%s order=%s getOrd=%s setDest=%s setDef=%s setAtk=%s clearMode=%s rethink=%s msg=%s",
+  "[AI-ENH][BOOT] APIs agentsIt=%s kick=%s order=%s getOrd=%s teamsEnemy=%s setDest=%s setDef=%s setAtk=%s clearMode=%s rethink=%s msg=%s",
   type(game.agentsIt), type(game.agent_kick), type(game.team_give_order),
-  type(game.team_get_movement_order), type(game.agent_set_scripted_destination),
+  type(game.team_get_movement_order), type(game.teams_are_enemies),
+  type(game.agent_set_scripted_destination),
   type(game.agent_set_defend_action), type(game.agent_set_attack_action),
   type(game.agent_clear_scripted_mode), type(game.agent_force_rethink),
   type(game.display_message)
