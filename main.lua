@@ -1,6 +1,6 @@
 -- main.lua
--- AI Enhancement: Utility AI + Action Sequences + Behavior Tree + Gang-Up Limiter
---                 + O(N) Spatial Grid + Anti-Standoff Watchdog
+-- AI Enhancement: Utility AI + Action Sequences + Combat BT + Gang-Up Limiter
+--                 + O(N) Spatial Grid + Commander BT Formation System
 -- Standalone build for WSE2 (no msfiles or gui.lua required)
 
 ---------------------------------------------------------------- WSE2 SAFETY SHIMS
@@ -44,7 +44,6 @@ local function isHuman(a, ag)
     local ok, res = pcall(game.agent_is_human, a)
     if ok then return res == true or res == 1 end
   end
-  -- Fallback: check troop ID (1-arg or 2-arg WSE2 signature)
   if type(game) == "table" and type(game.agent_get_troop_id) == "function" then
     local ok1, tid1 = pcall(game.agent_get_troop_id, a)
     if ok1 and type(tid1) == "number" and tid1 >= 0 then return true end
@@ -63,7 +62,6 @@ local function isAlive(a, ag)
     local ok, res = pcall(game.agent_is_alive, a)
     if ok then return res == true or res == 1 end
   end
-  -- Fallback: check hit points
   if type(game) == "table" and type(game.store_agent_hit_points) == "function" then
     local ok, hp = pcall(game.store_agent_hit_points, 0, a, 0)
     if ok and type(hp) == "number" then return hp > 0 end
@@ -78,8 +76,8 @@ local CFG = {
   diagIntervalMs      = 5000,  -- Stats interval when debug_messages = true
   telemetryIntervalMs = 15000, -- Clean stats interval even when debug_messages = false
 
-  fastTick            = 0.05,  -- 20 Hz: BT reflexes (block, kick dodge, action-sequence execution)
-  tacticalTick        = 0.20,  -- 5 Hz: Gang-up limiter + Utility AI + steering + standoff watchdog
+  fastTick            = 0.05,  -- 20 Hz: Combat BT reflexes (block, kick dodge, action-sequence execution)
+  tacticalTick        = 0.20,  -- 5 Hz: Gang-up limiter + Utility AI + steering + Commander BT
 
   eliteMinSkill       = 0.40,
 
@@ -122,17 +120,33 @@ local CFG = {
   unstuckSpeed        = 0.6,
   advanceGraceMs      = 1800,
 
-  antiStandoff        = true,
-  standoffSec         = 18,
-  standoffMinDist     = 12.0,
-  standoffMaxDist     = 75.0,
+  -- Commander BT Formation System
+  cmdEnabled             = true,
+  cmdVerboseLog          = true,  -- Detailed [AI-ENH][CMD] logs for elections, INT scaling, BT transitions & orders
+  cmdMinTickMs           = 1000,  -- Fastest BT evaluation interval (high INT)
+  cmdMaxTickMs           = 5000,  -- Slowest BT evaluation interval (low INT / sergeant)
+  cmdMinStalemateMs      = 15000, -- Shortest stalemate tolerance (high INT)
+  cmdMaxStalemateMs      = 40000, -- Longest stalemate tolerance (low INT)
+  cmdMinTransferDelayMs  = 2000,  -- Shortest hesitation on command transfer (high INT)
+  cmdMaxTransferDelayMs  = 6000,  -- Longest hesitation on command transfer (low INT)
+  cmdBaseSpotRadius      = 65.0,  -- Base non-omniscient spotting radius (m)
+  cmdMaxSpotRadius       = 140.0, -- Max spotting radius for high INT commanders (m)
+  cmdMeleeCloseDist      = 28.0,  -- Gap threshold where commander orders Charge
+  cmdInterventionCdMs    = 6000,  -- Minimum cooldown between BT order overrides
+  cmdStatTacticsWeight   = 0.60,  -- Weight for Tactics when ranking lord command stat
+  cmdStatIntWeight       = 0.40,  -- Weight for INT when ranking lord command stat
+  cmdIntRef              = 30,    -- Floor/running-max reference INT ceiling for scaling (auto-calibrated upward)
 }
 
 math.randomseed(math.floor(getTime()))
 
-local function clamp01(x)
-  if x < 0 then return 0 elseif x > 1 then return 1 end
+local function clamp(x, lo, hi)
+  if x < lo then return lo elseif x > hi then return hi end
   return x
+end
+
+local function clamp01(x)
+  return clamp(x, 0, 1)
 end
 
 ---------------------------------------------------------------- ALWAYS-ON DIAGNOSTICS & ERROR TRACKING
@@ -148,9 +162,11 @@ local _diag = {
   feints        = 0,
   sideDodges    = 0,
   nudges        = 0,
-  standoffs     = 0,
   steers        = 0,
   steerBad      = 0,
+  cmdEvals      = 0,
+  cmdOrders     = 0,
+  cmdElections  = 0,
   errors        = 0,
   steerSamples  = 0,
   firstLogged   = {},
@@ -169,16 +185,17 @@ local function diagReset()
   _diag.feints       = 0
   _diag.sideDodges   = 0
   _diag.nudges       = 0
-  _diag.standoffs    = 0
   _diag.steers       = 0
   _diag.steerBad     = 0
+  _diag.cmdEvals     = 0
+  _diag.cmdOrders    = 0
+  _diag.cmdElections = 0
   _diag.errors       = 0
   _diag.steerSamples = 0
   _diag.firstLogged  = {}
   _diag.errorLogged  = {}
 end
 
--- Always logged once per battle per key (even when debug_messages = false)
 local function diagEvent(key, msg)
   if not _diag.firstLogged[key] then
     _diag.firstLogged[key] = true
@@ -186,7 +203,12 @@ local function diagEvent(key, msg)
   end
 end
 
--- Always logs unique runtime errors with traceback (prevents log spam in loops)
+local function cmdLog(msg)
+  if CFG.cmdVerboseLog then
+    safeLog("[AI-ENH][CMD] " .. tostring(msg))
+  end
+end
+
 local function logError(context, err)
   _diag.errors = _diag.errors + 1
   local errKey = tostring(context) .. ":" .. tostring(err):sub(1, 120)
@@ -218,25 +240,28 @@ local function diagFlush(now)
   if (now - _diag.lastFlushMs) < interval then return end
   _diag.lastFlushMs = now
   safeLog(string.format(
-    "[AI-ENH][STATS] fast=%d tac=%d bots=%d | blk=%d kick=%d(fail=%d) kDodge=%d feint=%d sDodge=%d nudge=%d steer=%d(bad=%d) standoff=%d err=%d",
+    "[AI-ENH][STATS] fast=%d tac=%d bots=%d | blk=%d kick=%d(fail=%d) kDodge=%d feint=%d sDodge=%d nudge=%d steer=%d(bad=%d) | cmdEval=%d cmdOrd=%d cmdElec=%d err=%d",
     _diag.fastTicks, _diag.tacTicks, _diag.aliveBots,
     _diag.blocks, _diag.kicks, _diag.kickFail, _diag.kickDodges,
     _diag.feints, _diag.sideDodges, _diag.nudges,
-    _diag.steers, _diag.steerBad, _diag.standoffs, _diag.errors
+    _diag.steers, _diag.steerBad,
+    _diag.cmdEvals, _diag.cmdOrders, _diag.cmdElections, _diag.errors
   ))
-  _diag.fastTicks  = 0
-  _diag.tacTicks   = 0
-  _diag.blocks     = 0
-  _diag.kicks      = 0
-  _diag.kickFail   = 0
-  _diag.kickDodges = 0
-  _diag.feints     = 0
-  _diag.sideDodges = 0
-  _diag.nudges     = 0
-  _diag.standoffs  = 0
-  _diag.steers     = 0
-  _diag.steerBad   = 0
-  _diag.errors     = 0
+  _diag.fastTicks    = 0
+  _diag.tacTicks     = 0
+  _diag.blocks       = 0
+  _diag.kicks        = 0
+  _diag.kickFail     = 0
+  _diag.kickDodges   = 0
+  _diag.feints       = 0
+  _diag.sideDodges   = 0
+  _diag.nudges       = 0
+  _diag.steers       = 0
+  _diag.steerBad     = 0
+  _diag.cmdEvals     = 0
+  _diag.cmdOrders    = 0
+  _diag.cmdElections = 0
+  _diag.errors       = 0
 end
 
 ---------------------------------------------------------------- ON-SCREEN MESSAGE HELPER (IN-GAME)
@@ -244,28 +269,22 @@ local function showMsg(text, color)
   local s = tostring(text or "")
   local col = color or 0x55FF55
   if type(game) == "table" and type(game.display_message) == "function" then
-    local ok, err = pcall(game.display_message, s, col)
+    local ok = pcall(game.display_message, s, col)
     if ok then return true end
-    safeLog("[AI-ENH][MSG-ERR] game.display_message(s, col): " .. tostring(err))
-    ok, err = pcall(game.display_message, s)
+    ok = pcall(game.display_message, s)
     if ok then return true end
-    safeLog("[AI-ENH][MSG-ERR] game.display_message(s): " .. tostring(err))
   end
   if type(display_message) == "function" then
-    local ok, err = pcall(display_message, s, col)
+    local ok = pcall(display_message, s, col)
     if ok then return true end
-    safeLog("[AI-ENH][MSG-ERR] display_message(s, col): " .. tostring(err))
-    ok, err = pcall(display_message, s)
+    ok = pcall(display_message, s)
     if ok then return true end
-    safeLog("[AI-ENH][MSG-ERR] display_message(s): " .. tostring(err))
   end
   if type(game) == "table" and type(game.display_log_message) == "function" then
-    local ok, err = pcall(game.display_log_message, s, col)
+    local ok = pcall(game.display_log_message, s, col)
     if ok then return true end
-    safeLog("[AI-ENH][MSG-ERR] game.display_log_message(s, col): " .. tostring(err))
-    ok, err = pcall(game.display_log_message, s)
+    ok = pcall(game.display_log_message, s)
     if ok then return true end
-    safeLog("[AI-ENH][MSG-ERR] game.display_log_message(s): " .. tostring(err))
   end
   safeLog("[AI-ENH][MSG] " .. s)
   return false
@@ -402,33 +421,109 @@ do
   end
 end
 
----------------------------------------------------------------- DYNAMIC STAT AUTO-CALIBRATOR
+---------------------------------------------------------------- SHARED TROOP STAT HELPERS
+local function getTroopAttr(troop, attrId)
+  if not troop or troop < 0 then return 0 end
+  if type(game.store_attribute_level) == "function" then
+    local ok, val = pcall(game.store_attribute_level, 0, troop, attrId)
+    if ok and type(val) == "number" then return val end
+  end
+  return 0
+end
+
+local function getTroopSkill(troop, skillId)
+  if not troop or troop < 0 then return 0 end
+  if type(game.store_skill_level) == "function" then
+    local ok, val = pcall(game.store_skill_level, 0, troop, skillId)
+    if ok and type(val) == "number" then return val end
+  end
+  return 0
+end
+
+-- Intelligence = attr index 2; Tactics = skill index 15 (Native/WSE2 standard)
+local function getTroopINT(troop)
+  local v = getTroopAttr(troop, 2)
+  if v <= 0 then return 6 end
+  return v
+end
+
+local function getTroopTactics(troop)
+  return getTroopSkill(troop, 15)
+end
+
+local function getTroopLevel(troop)
+  if not troop or troop < 0 then return 1 end
+  if type(game.store_character_level) == "function" then
+    local ok, val = pcall(game.store_character_level, 0, troop)
+    if ok and type(val) == "number" then return val end
+  end
+  return 1
+end
+
+local function isHeroTroop(troop)
+  if not troop or troop < 0 then return false end
+  if type(game.troop_is_hero) == "function" then
+    local ok, res = pcall(game.troop_is_hero, troop)
+    if ok then return res == true or res == 1 end
+  end
+  return false
+end
+
+---------------------------------------------------------------- DYNAMIC STAT AUTO-CALIBRATOR (TROOPS + COMMANDER INT)
 local calibrated = false
+local calibLoggedOnce = false
 local skillCache, heroCache = {}, {}
 local function autoCalibrateStats(aliveAgents)
   if calibrated or #aliveAgents < 4 then return end
   local maxProf, maxLvl = 180, 35
+  local maxInt = CFG.cmdIntRef or 30
   for _, a in ipairs(aliveAgents) do
     local troop = game.agent_get_troop_id(0, a)
-    if troop and troop >= 0 and not game.troop_is_hero(troop) then
-      local p1 = game.store_proficiency_level(0, troop, 0) or 0
-      local p2 = game.store_proficiency_level(0, troop, 1) or 0
-      local p3 = game.store_proficiency_level(0, troop, 2) or 0
-      local lvl = game.store_character_level(0, troop) or 1
-      local topP = math.max(p1, p2, p3)
-      if topP > maxProf then maxProf = topP end
-      if lvl > maxLvl then maxLvl = lvl end
+    if troop and troop >= 0 then
+      if isHeroTroop(troop) then
+        local intVal = getTroopINT(troop)
+        if intVal > maxInt then maxInt = intVal end
+      else
+        local p1 = game.store_proficiency_level(0, troop, 0) or 0
+        local p2 = game.store_proficiency_level(0, troop, 1) or 0
+        local p3 = game.store_proficiency_level(0, troop, 2) or 0
+        local lvl = getTroopLevel(troop)
+        local topP = math.max(p1, p2, p3)
+        if topP > maxProf then maxProf = topP end
+        if lvl > maxLvl then maxLvl = lvl end
+      end
     end
   end
-  CFG.profRef           = math.max(200, math.floor(maxProf * 0.90))
-  CFG.levelRef          = math.max(40, math.floor(maxLvl * 0.95))
-  skillCache, heroCache = {}, {}
-  calibrated            = true
-  safeLog(string.format("[AI-ENH][CALIB] profRef=%d levelRef=%d (sampleBots=%d)", CFG.profRef, CFG.levelRef, #aliveAgents))
+
+  local newProfRef = math.max(CFG.profRef, math.floor(maxProf * 0.90))
+  local newLvlRef  = math.max(CFG.levelRef, math.floor(maxLvl * 0.95))
+  local newIntRef  = math.max(CFG.cmdIntRef, maxInt)
+
+  local troopChanged = (newProfRef > CFG.profRef) or (newLvlRef > CFG.levelRef)
+  local intChanged   = (newIntRef > CFG.cmdIntRef)
+
+  if troopChanged then
+    CFG.profRef  = newProfRef
+    CFG.levelRef = newLvlRef
+    skillCache, heroCache = {}, {}
+  end
+  if intChanged then
+    CFG.cmdIntRef = newIntRef
+  end
+
+  calibrated = true
+  if (not calibLoggedOnce) or troopChanged or intChanged then
+    calibLoggedOnce = true
+    safeLog(string.format(
+      "[AI-ENH][CALIB] profRef=%d levelRef=%d cmdIntRef=%d (sampleBots=%d)",
+      CFG.profRef, CFG.levelRef, CFG.cmdIntRef, #aliveAgents
+    ))
+  end
 end
 
 ---------------------------------------------------------------- HELPERS & O(N) SPATIAL GRID
 local function lerp(pair, s) return pair[1] + (pair[2] - pair[1]) * s end
+local function lerpNum(lo, hi, s) return lo + (hi - lo) * s end
 local function mirrorLR(d)
   if d == 1 then return 2 elseif d == 2 then return 1 end
   return d
@@ -481,14 +576,14 @@ local function getSkill(agent)
   local troop = game.agent_get_troop_id(0, agent)
   local s = skillCache[troop]
   if s then return s, heroCache[troop] end
-  local isHero = game.troop_is_hero(troop)
+  local isHero = isHeroTroop(troop)
   if isHero then
     s = 0.85
   else
     local p1 = game.store_proficiency_level(0, troop, 0) or 0
     local p2 = game.store_proficiency_level(0, troop, 1) or 0
     local p3 = game.store_proficiency_level(0, troop, 2) or 0
-    local lvl = game.store_character_level(0, troop) or 1
+    local lvl = getTroopLevel(troop)
     local prof = math.max(p1, p2, p3)
     s = clamp01(CFG.profWeight * clamp01(prof / CFG.profRef) + (1 - CFG.profWeight) * clamp01(lvl / CFG.levelRef))
   end
@@ -513,6 +608,51 @@ local function isFootBot(a)
       and game.agent_is_non_player(a) and (game.agent_get_horse(0, a) or -1) < 0
 end
 
+local function isArcher(a)
+  if type(game.agent_get_class) == "function" then
+    local ok, cls = pcall(game.agent_get_class, 0, a)
+    if ok and cls == 1 then return true end -- grc_archers = 1
+  end
+  return false
+end
+
+local function getMovementOrder(t, div)
+  if type(game.team_get_movement_order) ~= "function" then return nil end
+  local ok, ord = pcall(game.team_get_movement_order, 0, t, div)
+  if ok and type(ord) == "number" then return ord end
+  return nil
+end
+
+local function isChargingOrder(t, div)
+  local ord = getMovementOrder(t, div)
+  return ord == 3 -- mordr_charge
+end
+
+local function getPlayerAgent()
+  if type(game.get_player_agent_no) ~= "function" then return -1 end
+  local ok = pcall(game.get_player_agent_no, 0)
+  if not ok then return -1 end
+  local p = game.reg[0]
+  if p and p >= 0 then return p end
+  return -1
+end
+
+local function getPlayerTeam()
+  local p = getPlayerAgent()
+  if p >= 0 and (not game.agent_is_active or game.agent_is_active(p)) then
+    local ok, t = pcall(game.agent_get_team, 0, p)
+    if ok and type(t) == "number" then return t end
+  end
+  return -1
+end
+
+local function isPlayerConscious()
+  local p = getPlayerAgent()
+  if p < 0 then return false end
+  if game.agent_is_active and not game.agent_is_active(p) then return false end
+  return isAlive(p)
+end
+
 ---------------------------------------------------------------- STATE TABLES & MISSION RESET
 local nudging          = {}
 local dodges           = {}
@@ -523,10 +663,11 @@ local steering         = {}
 local stuckSide        = {}
 local lastMovingMs     = {}
 local lastTargetDist   = {}
-local lastAliveCnt     = 0
-local lastKillMs       = 0
-local lastWatchMs      = 0
 local missionAnnounced = false
+
+-- Commander BT per-team state
+local cmdState         = {}
+
 local function resetBattleState()
   nudging          = {}
   dodges           = {}
@@ -537,10 +678,9 @@ local function resetBattleState()
   stuckSide        = {}
   lastMovingMs     = {}
   lastTargetDist   = {}
-  lastAliveCnt     = 0
-  lastKillMs       = getTime()
-  lastWatchMs      = 0
   missionAnnounced = false
+  cmdState         = {}
+  calibrated       = false -- Re-check each battle while keeping running-max CFG ceilings
   diagReset()
 end
 
@@ -599,80 +739,517 @@ local function isPeacefulMission(tmpl)
   return (name ~= nil and PEACEFUL_MISSIONS[name] == true)
 end
 
----------------------------------------------------------------- ANTI-STANDOFF WATCHDOG
-local function getPlayerTeam()
-  if game.get_player_agent_no then
-    game.get_player_agent_no(0)
-    local p = game.reg[0]
-    if p and p >= 0 and (not game.agent_is_active or game.agent_is_active(p)) and isAlive(p) then
-      return game.agent_get_team(0, p)
+---------------------------------------------------------------- COMMANDER BT FORMATION SYSTEM
+-- Order constants (Warband Native / WSE2)
+local MORDR_HOLD    = 0
+local MORDR_FOLLOW  = 1
+local MORDR_CHARGE  = 3
+local MORDR_ADVANCE = 7
+
+local ORDER_NAMES = {
+  [0] = "HOLD",
+  [1] = "FOLLOW",
+  [2] = "STAND_GROUND",
+  [3] = "CHARGE",
+  [4] = "STAND_CLOSER",
+  [5] = "SPREAD_OUT",
+  [6] = "FALL_BACK",
+  [7] = "ADVANCE",
+}
+
+local function getCommandScore(troop)
+  local intVal = getTroopINT(troop)
+  local tacVal = getTroopTactics(troop)
+  local lvlVal = getTroopLevel(troop)
+  -- Blend Tactics (0..10 scaled to ~0..30) + INT + tiny level tie-breaker
+  local score = (tacVal * 3.0) * CFG.cmdStatTacticsWeight
+              + intVal * CFG.cmdStatIntWeight
+              + (lvlVal * 0.05)
+  return score, intVal, tacVal
+end
+
+-- Attempt to distinguish faction Marshal (checks troop slot/global if exposed, otherwise false)
+local function isTroopMarshal(troop)
+  if not troop or troop < 0 then return false end
+  if type(game.troop_slot_eq) == "function" then
+    -- In Native/many mods, slot_troop_occupation=2; marshal is stored in faction slot_faction_marshal=11
+    if type(game.store_troop_faction) == "function" and type(game.faction_slot_eq) == "function" then
+      local okF, fac = pcall(game.store_troop_faction, 0, troop)
+      if okF and type(fac) == "number" and fac >= 0 then
+        local okM, isM = pcall(game.faction_slot_eq, fac, 11, troop)
+        if okM and (isM == true or isM == 1) then return true end
+      end
     end
   end
-  return -1
+  return false
 end
-local function updateStandoffWatchdog(tmpl, alive, pos, team, now)
-  if not CFG.antiStandoff or not checkFieldMission(tmpl) then return end
-  if not game.team_give_order then return end
-  local count = #alive
-  if lastAliveCnt == 0 or count < lastAliveCnt then
-    lastKillMs = now
-  end
-  lastAliveCnt = count
-  if (now - lastKillMs) < (CFG.standoffSec * 1000) then return end
-  if (now - lastWatchMs) < 3000 then return end
 
-  for i = 1, #alive do
-    local a = alive[i]
-    local t = game.agent_ai_get_look_target(0, a)
-    if t and t >= 0 and pos[t] and team[t] ~= team[a] then
-      local dx = pos[a][1] - pos[t][1]
-      local dy = pos[a][2] - pos[t][2]
-      if (dx * dx + dy * dy) <= 64.0 then
-        lastKillMs = now
+-- Distinguish player party companions (heroes currently in main party, NOT vassal lords leading their own party)
+local function isPlayerPartyCompanion(troop)
+  if not troop or troop < 0 or not isHeroTroop(troop) then return false end
+  if type(game.party_count_members_of_type) == "function" then
+    local ok, cnt = pcall(game.party_count_members_of_type, 0, 0, troop) -- p_main_party = 0
+    if ok and type(cnt) == "number" and cnt > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+local function isTeamHoldingFormation(t)
+  -- Check infantry (0) and archers (1) and cavalry (2)
+  local foundAny = false
+  for div = 0, 2 do
+    local ord = getMovementOrder(t, div)
+    if ord ~= nil then
+      foundAny = true
+      if ord ~= MORDR_CHARGE then
+        return true, ord
+      end
+    end
+  end
+  if not foundAny then return false, nil end
+  return false, MORDR_CHARGE
+end
+
+local function getCommanderProfile(troop, isFallbackBot)
+  local score, intVal, tacVal = getCommandScore(troop)
+  -- Scale factor based strictly on clamped INT (0..1) relative to auto-calibrated cmdIntRef
+  local intNorm = clamp01(intVal / CFG.cmdIntRef)
+  if isFallbackBot then
+    intNorm = math.min(intNorm, 0.30) -- Field sergeants remain slower/less accurate than real lords
+  end
+  local tickMs          = math.floor(lerpNum(CFG.cmdMaxTickMs, CFG.cmdMinTickMs, intNorm))
+  local stalemateMs     = math.floor(lerpNum(CFG.cmdMaxStalemateMs, CFG.cmdMinStalemateMs, intNorm))
+  local transferDelayMs = math.floor(lerpNum(CFG.cmdMaxTransferDelayMs, CFG.cmdMinTransferDelayMs, intNorm))
+  local spotRadius      = lerpNum(CFG.cmdBaseSpotRadius, CFG.cmdMaxSpotRadius, intNorm)
+  local noisePct        = lerpNum(0.30, 0.05, intNorm) -- Coarser estimate for lower INT
+  return {
+    score           = score,
+    intVal          = intVal,
+    tacVal          = tacVal,
+    intNorm         = intNorm,
+    tickMs          = tickMs,
+    stalemateMs     = stalemateMs,
+    transferDelayMs = transferDelayMs,
+    spotRadius      = spotRadius,
+    noisePct        = noisePct,
+  }
+end
+
+local function getOrInitCmdState(t, now)
+  local st = cmdState[t]
+  if not st then
+    st = {
+      team               = t,
+      commanderAgent     = -1,
+      commanderTroop     = -1,
+      commanderRole      = "NONE", -- MARSHAL | LORD | COMPANION | SERGEANT_BOT | PLAYER | CHARGE_YIELD
+      profile            = nil,
+      btState            = "INIT",
+      sergeantUsed       = false,  -- Guarantees non-hero fallback runs at most ONCE
+      chargeIssued       = false,  -- Guarantees final Charge fallback fires ONCE then yields
+      yielded            = false,
+      lastEvalMs         = 0,
+      transferUntilMs    = 0,
+      lastInterventionMs = 0,
+      lastEnemyCnt       = 0,
+      lastMyCnt          = 0,
+      lastCasualtyMs     = now,
+      lastOrderIssued    = nil,
+      lastOrderMs        = 0,
+      lastLogBlackboard  = 0,
+      agentHitSnap       = 0,
+    }
+    cmdState[t] = st
+  end
+  return st
+end
+
+local function issueTeamOrder(st, order, reason, now)
+  if type(game.team_give_order) ~= "function" then return false end
+  if game.set_show_messages then game.set_show_messages(0) end
+  -- Issue to infantry (0) and cavalry (2); keep archers (1) separate unless charging/advancing
+  pcall(game.team_give_order, st.team, 0, order)
+  pcall(game.team_give_order, st.team, 2, order)
+  if order == MORDR_CHARGE then
+    pcall(game.team_give_order, st.team, 1, MORDR_ADVANCE)
+  end
+  if game.set_show_messages then game.set_show_messages(1) end
+  st.lastOrderIssued    = order
+  st.lastOrderMs        = now
+  st.lastInterventionMs = now
+  _diag.cmdOrders       = _diag.cmdOrders + 1
+  cmdLog(string.format(
+    "ORDER team=%d role=%s cmdAgent=%d -> %s(%d) reason=%s",
+    st.team, st.commanderRole, st.commanderAgent,
+    tostring(ORDER_NAMES[order] or order), order, reason
+  ))
+  return true
+end
+
+local function electCommander(st, teamAgents, isAllyTeam, now, reason)
+  _diag.cmdElections = _diag.cmdElections + 1
+  local playerAgent = getPlayerAgent()
+  local playerAlive = isAllyTeam and isPlayerConscious()
+  local playerScore = -1
+  if playerAlive then
+    local pTroop = game.agent_get_troop_id(0, playerAgent)
+    playerScore = getCommandScore(pTroop)
+  end
+
+  local marshals, lords, companions, bestBot = {}, {}, {}, nil
+  local bestBotScore = -1
+
+  for i = 1, #teamAgents do
+    local a = teamAgents[i]
+    if game.agent_is_non_player(a) and isAlive(a) then
+      local troop = game.agent_get_troop_id(0, a)
+      local score, intVal, tacVal = getCommandScore(troop)
+      if isHeroTroop(troop) then
+        if isAllyTeam and isPlayerPartyCompanion(troop) then
+          companions[#companions + 1] = { a = a, troop = troop, score = score, intVal = intVal, tacVal = tacVal }
+        elseif isTroopMarshal(troop) then
+          marshals[#marshals + 1] = { a = a, troop = troop, score = score, intVal = intVal, tacVal = tacVal }
+        else
+          lords[#lords + 1] = { a = a, troop = troop, score = score, intVal = intVal, tacVal = tacVal }
+        end
+      else
+        if score > bestBotScore then
+          bestBotScore = score
+          bestBot = { a = a, troop = troop, score = score, intVal = intVal, tacVal = tacVal }
+        end
+      end
+    end
+  end
+
+  local function sortDesc(list)
+    table.sort(list, function(x, y) return x.score > y.score end)
+  end
+  sortDesc(marshals)
+  sortDesc(lords)
+  sortDesc(companions)
+
+  local prevRole  = st.commanderRole
+  local prevAgent = st.commanderAgent
+  local chosen    = nil
+  local role      = "NONE"
+
+  if isAllyTeam then
+    -- 1. Marshal always leads first
+    if #marshals > 0 then
+      chosen = marshals[1]
+      role   = "MARSHAL"
+    -- 2. If player is conscious, only yield command to a lord with strictly higher stat than the player
+    elseif playerAlive then
+      if #lords > 0 and lords[1].score > playerScore then
+        chosen = lords[1]
+        role   = "LORD"
+      else
+        st.commanderAgent = playerAgent
+        st.commanderTroop = game.agent_get_troop_id(0, playerAgent)
+        st.commanderRole  = "PLAYER"
+        st.profile        = nil
+        st.btState        = "YIELD_PLAYER"
+        st.yielded        = false
+        cmdLog(string.format(
+          "ELECT team=%d (%s) -> PLAYER (agent=%d pScore=%.2f, no Marshal/higher lord) prev=%s(%d)",
+          st.team, reason, playerAgent, playerScore, prevRole, prevAgent
+        ))
         return
       end
-    end
-  end
-
-  local sumX, sumY, cnt = {}, {}, {}
-  for _, a in ipairs(alive) do
-    local t = team[a]
-    sumX[t] = (sumX[t] or 0) + pos[a][1]
-    sumY[t] = (sumY[t] or 0) + pos[a][2]
-    cnt[t]  = (cnt[t] or 0) + 1
-  end
-  local teams = {}
-  for t, c in pairs(cnt) do
-    if c > 0 then teams[#teams + 1] = t end
-  end
-  if #teams < 2 then return end
-
-  local t1, t2 = teams[1], teams[2]
-  local cx1, cy1 = sumX[t1] / cnt[t1], sumY[t1] / cnt[t1]
-  local cx2, cy2 = sumX[t2] / cnt[t2], sumY[t2] / cnt[t2]
-  local dx, dy = cx2 - cx1, cy2 - cy1
-  local gap = math.sqrt(dx * dx + dy * dy)
-
-  if gap <= CFG.standoffMaxDist then
-    local playerTeam = getPlayerTeam()
-    -- Once armies are within 48m, ALWAYS issue Charge (3) so clashing lines never pull back to reform
-    local order = (gap <= 48.0) and 3 or 7
-    local orderedTeams = {}
-    if game.set_show_messages then game.set_show_messages(0) end
-    for _, t in ipairs(teams) do
-      if t ~= playerTeam then
-        game.team_give_order(t, 0, order)
-        game.team_give_order(t, 2, order)
-        orderedTeams[#orderedTeams + 1] = tostring(t)
+    -- 3. Player is unconscious: highest-stat lord -> party companion -> sergeant bot (if formation held, once) -> CHARGE
+    else
+      if #lords > 0 then
+        chosen = lords[1]
+        role   = "LORD"
+      elseif #companions > 0 then
+        chosen = companions[1]
+        role   = "COMPANION"
+      else
+        local holding, sampleOrd = isTeamHoldingFormation(st.team)
+        if holding and not st.sergeantUsed and bestBot then
+          st.sergeantUsed = true
+          chosen = bestBot
+          role   = "SERGEANT_BOT"
+          cmdLog(string.format(
+            "ELECT team=%d (%s) player UNCONSCIOUS, formation maintained (ord=%s) -> promoting SERGEANT_BOT once",
+            st.team, reason, tostring(sampleOrd)
+          ))
+        else
+          st.commanderAgent = -1
+          st.commanderTroop = -1
+          st.commanderRole  = "CHARGE_YIELD"
+          st.profile        = nil
+          st.btState        = "CHARGE_FALLBACK"
+          st.yielded        = true
+          if not st.chargeIssued then
+            st.chargeIssued = true
+            issueTeamOrder(st, MORDR_CHARGE,
+              holding and "no_commanders_sergeant_spent" or "player_ko_no_formation", now)
+          end
+          cmdLog(string.format(
+            "ELECT team=%d (%s) -> CHARGE_YIELD (holding=%s sergeantUsed=%s)",
+            st.team, reason, tostring(holding), tostring(st.sergeantUsed)
+          ))
+          return
+        end
       end
     end
-    if game.set_show_messages then game.set_show_messages(1) end
-    lastWatchMs = now
-    _diag.standoffs = _diag.standoffs + 1
-    safeLog(string.format(
-      "[AI-ENH][ACT] Standoff Watchdog gap=%.1fm order=%d playerTeam=%d ordered=[%s]",
-      gap, order, playerTeam, table.concat(orderedTeams, ",")
+  else
+    -- Enemy side: Marshal -> highest-stat lord -> highest-stat bot (once) -> CHARGE
+    if #marshals > 0 then
+      chosen = marshals[1]
+      role   = "MARSHAL"
+    elseif #lords > 0 then
+      chosen = lords[1]
+      role   = "LORD"
+    elseif not st.sergeantUsed and bestBot then
+      st.sergeantUsed = true
+      chosen = bestBot
+      role   = "SERGEANT_BOT"
+    else
+      st.commanderAgent = -1
+      st.commanderTroop = -1
+      st.commanderRole  = "CHARGE_YIELD"
+      st.profile        = nil
+      st.btState        = "CHARGE_FALLBACK"
+      st.yielded        = true
+      if not st.chargeIssued then
+        st.chargeIssued = true
+        issueTeamOrder(st, MORDR_CHARGE, "enemy_no_commanders_sergeant_spent", now)
+      end
+      cmdLog(string.format(
+        "ELECT team=%d (%s) ENEMY -> CHARGE_YIELD (sergeantUsed=%s)",
+        st.team, reason, tostring(st.sergeantUsed)
+      ))
+      return
+    end
+  end
+
+  if chosen then
+    local prof = getCommanderProfile(chosen.troop, role == "SERGEANT_BOT")
+    st.commanderAgent = chosen.a
+    st.commanderTroop = chosen.troop
+    st.commanderRole  = role
+    st.profile        = prof
+    st.yielded        = false
+    st.btState        = "ACTIVE"
+    if prevRole ~= "NONE" and prevAgent ~= chosen.a then
+      st.transferUntilMs = now + prof.transferDelayMs
+      st.btState = "TRANSFER_DELAY"
+    else
+      st.transferUntilMs = 0
+    end
+    cmdLog(string.format(
+      "ELECT team=%d (%s) side=%s -> %s agent=%d troop=%d score=%.2f INT=%d/%d TAC=%d | tick=%dms stalemate=%dms xferDelay=%dms spot=%.1fm noise=+/-%.0f%% prev=%s(%d)",
+      st.team, reason, isAllyTeam and "ALLY" or "ENEMY",
+      role, chosen.a, chosen.troop, prof.score, prof.intVal, CFG.cmdIntRef, prof.tacVal,
+      prof.tickMs, prof.stalemateMs, prof.transferDelayMs, prof.spotRadius, prof.noisePct * 100,
+      prevRole, prevAgent
     ))
+  end
+end
+
+local function buildBlackboard(st, myAgents, enemyAgents, pos, now)
+  local prof = st.profile
+  local cmdPos = pos[st.commanderAgent]
+  if not cmdPos then return nil end
+
+  local cx, cy = cmdPos[1], cmdPos[2]
+  local spotSq = prof.spotRadius * prof.spotRadius
+  local visibleEnemies = 0
+  local minGapSq = math.huge
+  local sumEX, sumEY = 0, 0
+  local meleeContact = false
+  local enemyRangedNear = 0
+
+  for i = 1, #enemyAgents do
+    local e = enemyAgents[i]
+    local ep = pos[e]
+    if ep then
+      local dx, dy = ep[1] - cx, ep[2] - cy
+      local dSq = dx * dx + dy * dy
+      if dSq <= spotSq then
+        visibleEnemies = visibleEnemies + 1
+        sumEX = sumEX + ep[1]
+        sumEY = sumEY + ep[2]
+        if dSq < minGapSq then minGapSq = dSq end
+        if isArcher(e) then enemyRangedNear = enemyRangedNear + 1 end
+      end
+      if dSq <= 64.0 then
+        meleeContact = true
+      end
+    end
+  end
+
+  -- Also check if any friendly unit is directly in melee contact
+  if not meleeContact then
+    for i = 1, #myAgents do
+      local a = myAgents[i]
+      local t = game.agent_ai_get_look_target(0, a)
+      if t and t >= 0 and pos[t] and pos[a] then
+        local dx, dy = pos[a][1] - pos[t][1], pos[a][2] - pos[t][2]
+        if (dx * dx + dy * dy) <= 64.0 then
+          meleeContact = true
+          break
+        end
+      end
+    end
+  end
+
+  -- Apply non-omniscient noise bucket based on commander INT
+  local noiseFactor = 1.0 + (math.random() * 2 - 1) * prof.noisePct
+  local estEnemies = math.floor(visibleEnemies * noiseFactor + 0.5)
+  local minGap = (minGapSq < math.huge) and math.sqrt(minGapSq) or 999.0
+
+  -- Track casualties to detect real stalemate vs active fighting
+  local curMyCnt = #myAgents
+  local curEnCnt = #enemyAgents
+  if st.lastMyCnt > 0 and (curMyCnt < st.lastMyCnt or curEnCnt < st.lastEnCnt) then
+    st.lastCasualtyMs = now
+  end
+  if meleeContact then
+    st.lastCasualtyMs = now
+  end
+  st.lastMyCnt = curMyCnt
+  st.lastEnCnt = curEnCnt
+
+  local stalemateSec = (now - st.lastCasualtyMs) / 1000.0
+  local underRangedPressure = (enemyRangedNear >= 3 and minGap > CFG.cmdMeleeCloseDist and stalemateSec >= 8.0)
+
+  return {
+    visibleEnemies      = visibleEnemies,
+    estEnemies          = estEnemies,
+    myCount             = curMyCnt,
+    minGap              = minGap,
+    meleeContact        = meleeContact,
+    stalemateMs         = now - st.lastCasualtyMs,
+    underRangedPressure = underRangedPressure,
+    enemyRangedNear     = enemyRangedNear,
+  }
+end
+
+local function setBtState(st, newState, detail)
+  if st.btState ~= newState then
+    local old = st.btState
+    st.btState = newState
+    cmdLog(string.format(
+      "BT team=%d role=%s state: %s -> %s%s",
+      st.team, st.commanderRole, old, newState, detail and (" (" .. detail .. ")") or ""
+    ))
+  end
+end
+
+local function updateCommanderBT(tmpl, alive, pos, team, now)
+  if not CFG.cmdEnabled or not checkFieldMission(tmpl) then return end
+  if type(game.team_give_order) ~= "function" then return end
+
+  local byTeam = {}
+  for i = 1, #alive do
+    local a = alive[i]
+    local t = team[a]
+    if t ~= nil then
+      local list = byTeam[t]
+      if not list then
+        list = {}
+        byTeam[t] = list
+      end
+      list[#list + 1] = a
+    end
+  end
+
+  local teamIds = {}
+  for t in pairs(byTeam) do teamIds[#teamIds + 1] = t end
+  if #teamIds < 2 then return end
+
+  local playerTeam = getPlayerTeam()
+
+  for _, t in ipairs(teamIds) do
+    local st = getOrInitCmdState(t, now)
+    local isAllyTeam = (t == playerTeam)
+    local myAgents = byTeam[t]
+    local enemyAgents = {}
+    for _, ot in ipairs(teamIds) do
+      if ot ~= t then
+        local ol = byTeam[ot]
+        for i = 1, #ol do enemyAgents[#enemyAgents + 1] = ol[i] end
+      end
+    end
+
+    -- Skip yielded teams (already issued final Charge fallback)
+    if st.yielded and st.commanderRole == "CHARGE_YIELD" then
+      -- Do nothing; respect engine / FormAI / PBOD
+    else
+      -- Re-elect if no commander yet, or if current commander died/fell unconscious,
+      -- or if player regained/lost consciousness while ally side was assigned
+      local needElection = false
+      local electReason = ""
+
+      if st.commanderRole == "NONE" then
+        needElection = true
+        electReason = "initial"
+      elseif st.commanderRole == "PLAYER" then
+        if not isPlayerConscious() then
+          needElection = true
+          electReason = "player_unconscious"
+        end
+      elseif st.commanderAgent < 0 or not isAlive(st.commanderAgent) then
+        needElection = true
+        electReason = "commander_down"
+      end
+
+      if needElection then
+        electCommander(st, myAgents, isAllyTeam, now, electReason)
+      end
+
+      -- If commander is active AI (not player and not yielded), run INT-paced BT
+      if st.profile and st.commanderRole ~= "PLAYER" and not st.yielded then
+        if now < st.transferUntilMs then
+          setBtState(st, "TRANSFER_DELAY",
+            string.format("remaining=%.1fs", (st.transferUntilMs - now) / 1000.0))
+        elseif (now - st.lastEvalMs) >= st.profile.tickMs then
+          st.lastEvalMs = now
+          _diag.cmdEvals = _diag.cmdEvals + 1
+
+          local bb = buildBlackboard(st, myAgents, enemyAgents, pos, now)
+          if bb then
+            if (now - st.lastLogBlackboard) >= 10000 then
+              st.lastLogBlackboard = now
+              cmdLog(string.format(
+                "BB team=%d role=%s int=%d/%d | visEn=%d(est=%d) my=%d gap=%.1fm melee=%s stalemate=%.1fs rangedNear=%d",
+                st.team, st.commanderRole, st.profile.intVal, CFG.cmdIntRef,
+                bb.visibleEnemies, bb.estEnemies, bb.myCount,
+                bb.minGap, tostring(bb.meleeContact), bb.stalemateMs / 1000.0, bb.enemyRangedNear
+              ))
+            end
+
+            local canIntervene = (now - st.lastInterventionMs) >= CFG.cmdInterventionCdMs
+
+            -- Selector BT (High -> Low priority)
+            if bb.visibleEnemies == 0 then
+              setBtState(st, "NO_VISUAL", "yielding to formation mod")
+            elseif bb.meleeContact then
+              setBtState(st, "ENGAGED", "melee contact active")
+            elseif canIntervene and bb.minGap <= CFG.cmdMeleeCloseDist then
+              setBtState(st, "CLOSE_CHARGE", string.format("gap=%.1fm", bb.minGap))
+              issueTeamOrder(st, MORDR_CHARGE, string.format("enemy_close_gap=%.1fm", bb.minGap), now)
+            elseif canIntervene and bb.underRangedPressure then
+              setBtState(st, "COUNTER_RANGED", string.format("rangedNear=%d gap=%.1fm", bb.enemyRangedNear, bb.minGap))
+              issueTeamOrder(st, MORDR_ADVANCE, "under_ranged_pressure", now)
+            elseif canIntervene and bb.stalemateMs >= st.profile.stalemateMs then
+              local ord = (bb.minGap <= 48.0) and MORDR_CHARGE or MORDR_ADVANCE
+              setBtState(st, "BREAK_STALEMATE",
+                string.format("stale=%.1fs >= %.1fs", bb.stalemateMs / 1000.0, st.profile.stalemateMs / 1000.0))
+              issueTeamOrder(st, ord,
+                string.format("stalemate_%.1fs_gap_%.1fm", bb.stalemateMs / 1000.0, bb.minGap), now)
+            else
+              setBtState(st, "YIELD_FORMATION", "letting formation mod hold")
+            end
+          end
+        end
+      end
+    end
   end
 end
 
@@ -680,6 +1257,8 @@ end
 local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
   if not CFG.steerEnabled or not checkFieldMission(tmpl) then return end
   local sepDistSq = CFG.allySepDist * CFG.allySepDist
+  local playerTeam = getPlayerTeam()
+
   for a, exp in pairs(steering) do
     local t = pos[a] and game.agent_ai_get_look_target(0, a) or -1
     local d = (t >= 0 and pos[t]) and math.sqrt((pos[a][1] - pos[t][1]) ^ 2 + (pos[a][2] - pos[t][2]) ^ 2) or 0
@@ -691,79 +1270,86 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
       steering[a] = nil
     end
   end
+
   for _, a in ipairs(alive) do
     if game.agent_is_non_player(a) and not nudging[a] and not dodges[a] then
-      local t = game.agent_ai_get_look_target(0, a)
-      if t and t >= 0 and pos[t] and team[t] ~= team[a] then
-        local ax, ay = pos[a][1], pos[a][2]
-        local dx, dy = pos[t][1] - ax, pos[t][2] - ay
-        local d = math.sqrt(dx * dx + dy * dy)
-        if d > CFG.steerMinDist and d < CFG.steerMaxDist then
-          game.agent_get_speed(1, a)
-          local spd = math.sqrt((game.preg[1].o.x) ^ 2 + (game.preg[1].o.y) ^ 2)
-          local prev = lastTargetDist[a]
-          local isClosing = prev and prev.target == t and (prev.dist - d) > 0.12
-          lastTargetDist[a] = { target = t, dist = d }
-          local isMoving = (spd >= CFG.unstuckSpeed) or isClosing
-          if isMoving then
-            lastMovingMs[a] = now
-            stuckSide[a] = nil
-          end
-          local recentlyAdvancing = lastMovingMs[a] and ((now - lastMovingMs[a]) <= CFG.advanceGraceMs)
-          if isMoving or recentlyAdvancing then
-            local ux, uy = dx / d, dy / d
-            local rx, ry = uy, -ux
-            local sepX, sepY, neighbors = 0, 0, 0
+      local tTeam = team[a]
+      local div = (type(game.agent_get_division) == "function") and game.agent_get_division(0, a) or -1
+      -- Never steer archers or override non-charging player/formation divisions
+      if isArcher(a) or (tTeam == playerTeam and not isChargingOrder(tTeam, div)) or not isChargingOrder(tTeam, div) then
+        lastTargetDist[a] = nil
+        lastMovingMs[a]   = nil
+        stuckSide[a]      = nil
+      else
+        local t = game.agent_ai_get_look_target(0, a)
+        if t and t >= 0 and pos[t] and team[t] ~= tTeam then
+          local ax, ay = pos[a][1], pos[a][2]
+          local dx, dy = pos[t][1] - ax, pos[t][2] - ay
+          local d = math.sqrt(dx * dx + dy * dy)
+          if d > CFG.steerMinDist and d < CFG.steerMaxDist then
+            game.agent_get_speed(1, a)
+            local spd = math.sqrt((game.preg[1].o.x) ^ 2 + (game.preg[1].o.y) ^ 2)
+            local isMoving = (spd >= CFG.unstuckSpeed)
             if isMoving then
-              forEachNearby(grid, ax, ay, function(other)
-                if other ~= a and team[other] == team[a] then
-                  local adx, ady = ax - pos[other][1], ay - pos[other][2]
-                  local adSq = adx * adx + ady * ady
-                  if adSq > 0.0025 and adSq < sepDistSq then
-                    local ad = math.sqrt(adSq)
-                    local weight = (CFG.allySepDist - ad) / CFG.allySepDist
-                    sepX = sepX + (adx / ad) * weight
-                    sepY = sepY + (ady / ad) * weight
-                    neighbors = neighbors + 1
+              lastMovingMs[a] = now
+              stuckSide[a] = nil
+            end
+            local recentlyAdvancing = lastMovingMs[a] and ((now - lastMovingMs[a]) <= CFG.advanceGraceMs)
+            if isMoving or recentlyAdvancing then
+              local ux, uy = dx / d, dy / d
+              local rx, ry = uy, -ux
+              local sepX, sepY, neighbors = 0, 0, 0
+              if isMoving then
+                forEachNearby(grid, ax, ay, function(other)
+                  if other ~= a and team[other] == tTeam then
+                    local adx, ady = ax - pos[other][1], ay - pos[other][2]
+                    local adSq = adx * adx + ady * ady
+                    if adSq > 0.0025 and adSq < sepDistSq then
+                      local ad = math.sqrt(adSq)
+                      local weight = (CFG.allySepDist - ad) / CFG.allySepDist
+                      sepX = sepX + (adx / ad) * weight
+                      sepY = sepY + (ady / ad) * weight
+                      neighbors = neighbors + 1
+                    end
                   end
+                end)
+              end
+              local sidestep = 0
+              if not isMoving and recentlyAdvancing then
+                stuckSide[a] = stuckSide[a] or ((a % 2 == 0) and 1 or -1)
+                sidestep = stuckSide[a] * 3.0
+              end
+              if neighbors > 0 or sidestep ~= 0 then
+                local lat = (sepX * rx + sepY * ry) * 2.0 + sidestep
+                local wx = ax + ux * 5.0 + rx * lat
+                local wy = ay + uy * 5.0 + ry * lat
+                game.agent_get_position(2, a)
+                local p = game.preg[2]
+                p.o.x = wx
+                p.o.y = wy
+                game.preg[2] = p
+                local chk = game.preg[2].o
+                if math.abs(chk.x - wx) > 0.1 or math.abs(chk.y - wy) > 0.1 then
+                  _diag.steerBad = _diag.steerBad + 1
+                  diagEvent("steer_bad", string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk.y))
                 end
-              end)
-            end
-            local sidestep = 0
-            if not isMoving and recentlyAdvancing then
-              stuckSide[a] = stuckSide[a] or ((a % 2 == 0) and 1 or -1)
-              sidestep = stuckSide[a] * 3.0
-            end
-            if neighbors > 0 or sidestep ~= 0 then
-              local lat = (sepX * rx + sepY * ry) * 2.0 + sidestep
-              local wx = ax + ux * 5.0 + rx * lat
-              local wy = ay + uy * 5.0 + ry * lat
-              game.agent_get_position(2, a)
-              local p = game.preg[2]
-              p.o.x = wx
-              p.o.y = wy
-              game.preg[2] = p
-              local chk = game.preg[2].o
-              if math.abs(chk.x - wx) > 0.1 or math.abs(chk.y - wy) > 0.1 then
-                _diag.steerBad = _diag.steerBad + 1
-                diagEvent("steer_bad", string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk.y))
+                _diag.steers = _diag.steers + 1
+                if CFG.debug_messages and _diag.steerSamples < 6 then
+                  _diag.steerSamples = _diag.steerSamples + 1
+                  safeLog(string.format("[AI-ENH][STEER] agent=%d at=(%.1f,%.1f) dest=(%.1f,%.1f) enemy=(%.1f,%.1f) enemyDist=%.1f",
+                    a, ax, ay, wx, wy, pos[t][1], pos[t][2], d))
+                end
+                game.agent_set_scripted_destination(a, 2, 1, 0)
+                steering[a] = now + 450
               end
-              _diag.steers = _diag.steers + 1
-              if CFG.debug_messages and _diag.steerSamples < 6 then
-                _diag.steerSamples = _diag.steerSamples + 1
-                safeLog(string.format("[AI-ENH][STEER] agent=%d at=(%.1f,%.1f) dest=(%.1f,%.1f) enemy=(%.1f,%.1f) enemyDist=%.1f",
-                  a, ax, ay, wx, wy, pos[t][1], pos[t][2], d))
-              end
-              game.agent_set_scripted_destination(a, 2, 1, 0)
-              steering[a] = now + 450
+            else
+              stuckSide[a] = nil
             end
           else
-            stuckSide[a] = nil
+            lastTargetDist[a] = nil
+            lastMovingMs[a]   = nil
+            stuckSide[a]      = nil
           end
-        else
-          lastTargetDist[a] = nil
-          lastMovingMs[a]   = nil
-          stuckSide[a]      = nil
         end
       end
     end
@@ -834,7 +1420,7 @@ local function evaluateUtilityAndPlan(a, target, dist, nearbyEnemies, now)
   end
 end
 
----------------------------------------------------------------- BEHAVIOR TREE (FAST TICK 0.05s)
+---------------------------------------------------------------- COMBAT BEHAVIOR TREE (FAST TICK 0.05s)
 local function onFastTick(tmpl)
   if not CFG.enabled or isPeacefulMission(tmpl) then return true end
   local now = getTime()
@@ -1048,7 +1634,7 @@ local function onTacticalTick(tmpl)
   if #alive == 0 then return true end
   if not calibrated then autoCalibrateStats(alive) end
   local grid = buildSpatialGrid(alive, pos)
-  updateStandoffWatchdog(tmpl, alive, pos, team, now)
+  updateCommanderBT(tmpl, alive, pos, team, now)
   updateFieldSteering(tmpl, alive, pos, team, grid, now)
   local function dist(a, b)
     local dx, dy = pos[a][1] - pos[b][1], pos[a][2] - pos[b][2]
@@ -1137,8 +1723,9 @@ for i = 0, numTemplates - 1 do
       missionAnnounced = true
       local tName = tostring(getMissionTemplateName(i) or "unknown")
       safeLog(string.format(
-        "[AI-ENH][MISSION] START tmpl=%d name=%s field=%s peaceful=%s enabled=%s",
-        i, tName, tostring(checkFieldMission(i)), tostring(isPeacefulMission(i)), tostring(CFG.enabled)
+        "[AI-ENH][MISSION] START tmpl=%d name=%s field=%s peaceful=%s enabled=%s cmdBT=%s",
+        i, tName, tostring(checkFieldMission(i)), tostring(isPeacefulMission(i)),
+        tostring(CFG.enabled), tostring(CFG.cmdEnabled)
       ))
       showMsg("AI Enhancement: Active")
     end
@@ -1154,18 +1741,19 @@ end
 
 ---------------------------------------------------------------- ALWAYS-ON STARTUP SNAPSHOT
 safeLog(string.format(
-  "[AI-ENH][BOOT] Loaded mod=%s templates=%d enabled=%s debug=%s kick=%s feint=%s sDodge=%s steer=%s standoff=%s",
+  "[AI-ENH][BOOT] Loaded mod=%s templates=%d enabled=%s debug=%s kick=%s feint=%s sDodge=%s steer=%s cmdBT=%s cmdLog=%s",
   tostring(MOD_NAME), numTemplates,
   tostring(CFG.enabled), tostring(CFG.debug_messages),
   tostring(CFG.enableKick), tostring(CFG.enableFeint), tostring(CFG.enableSideDodge),
-  tostring(CFG.steerEnabled), tostring(CFG.antiStandoff)
+  tostring(CFG.steerEnabled), tostring(CFG.cmdEnabled), tostring(CFG.cmdVerboseLog)
 ))
 safeLog(string.format(
-  "[AI-ENH][BOOT] APIs agentsIt=%s kick=%s order=%s setDest=%s setDef=%s setAtk=%s clearMode=%s rethink=%s msg=%s",
+  "[AI-ENH][BOOT] APIs agentsIt=%s kick=%s order=%s getOrd=%s setDest=%s setDef=%s setAtk=%s clearMode=%s rethink=%s msg=%s",
   type(game.agentsIt), type(game.agent_kick), type(game.team_give_order),
-  type(game.agent_set_scripted_destination), type(game.agent_set_defend_action),
-  type(game.agent_set_attack_action), type(game.agent_clear_scripted_mode),
-  type(game.agent_force_rethink), type(game.display_message)
+  type(game.team_get_movement_order), type(game.agent_set_scripted_destination),
+  type(game.agent_set_defend_action), type(game.agent_set_attack_action),
+  type(game.agent_clear_scripted_mode), type(game.agent_force_rethink),
+  type(game.display_message)
 ))
 
 ---------------------------------------------------------------- MAIN MENU API CHECK (DEBUG ONLY)
