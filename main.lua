@@ -72,71 +72,71 @@ end
 
 ---------------------------------------------------------------- CONFIG (EDIT HERE)
 local CFG = {
-  enabled             = true,
-  debug_messages      = false, -- Verbose logs only (API scan, probe, steer samples)
-  diagIntervalMs      = 5000,  -- Stats interval when debug_messages = true
-  telemetryIntervalMs = 15000, -- Clean stats interval even when debug_messages = false
+  enabled               = true,
+  debug_messages        = false, -- Verbose logs only (API scan, probe, steer samples)
+  diagIntervalMs        = 5000,  -- Stats interval when debug_messages = true
+  telemetryIntervalMs   = 15000, -- Clean stats interval even when debug_messages = false
 
-  fastTick            = 0.05,  -- 20 Hz: Combat BT reflexes (block, kick dodge, action-sequence execution)
-  tacticalTick        = 0.20,  -- 5 Hz: Gang-up limiter + Utility AI + steering + Commander BT
+  fastTick              = 0.05,  -- 20 Hz: Combat BT reflexes (block, kick dodge, action-sequence execution)
+  tacticalTick          = 0.20,  -- 5 Hz: Gang-up limiter + Utility AI + steering + Commander BT
 
-  eliteMinSkill       = 0.40,
+  eliteMinSkill         = 0.40,
 
   -- Gang-up limiter
-  reach               = 3.5,
-  cap                 = 3,
-  searchDist          = 5.5,
-  nudgeMs             = 450,
+  reach                 = 3.5,
+  cap                   = 3,
+  searchDist            = 5.5,
+  nudgeMs               = 450,
 
-  profRef             = 200,
-  levelRef            = 40,
-  profWeight          = 0.75,
+  profRef               = 200,
+  levelRef              = 40,
+  profWeight            = 0.75,
 
-  blockReach          = 2.6,
-  blockMs             = 400,
-  reactChance         = { 0.80, 0.97 },
-  reactMs             = { 260, 100 },
-  dirAccuracy         = { 0.96, 0.98 },
-  jitter              = 0.15,
-  kickDodgeDist       = 1.65,
-  kickDodgeMs         = 220,
-  kickDodgeCdMs       = 2400,
+  blockReach            = 2.6,
+  blockMs               = 400,
+  reactChance           = { 0.80, 0.97 },
+  reactMs               = { 260, 100 },
+  dirAccuracy           = { 0.96, 0.98 },
+  jitter                = 0.15,
+  kickDodgeDist         = 1.65,
+  kickDodgeMs           = 220,
+  kickDodgeCdMs         = 2400,
 
-  enableKick          = true,
-  enableFeint         = true,
-  enableSideDodge     = true,
-  kickReach           = 1.65,
-  kickLockMs          = 550,
-  kickCooldownMs      = 2800,
-  feintHoldMs         = 190,
-  feintCooldownMs     = 2200,
-  sideDodgeDist       = 130,
-  sideDodgeMs         = 350,
-  sideDodgeCdMs       = 2600,
+  enableKick            = true,
+  enableFeint           = true,
+  enableSideDodge       = true,
+  kickReach             = 1.65,
+  kickLockMs            = 550,
+  kickCooldownMs        = 2800,
+  feintHoldMs           = 190,
+  feintCooldownMs       = 2200,
+  sideDodgeDist         = 130,
+  sideDodgeMs           = 350,
+  sideDodgeCdMs         = 2600,
 
-  steerEnabled        = true,
-  steerMinDist        = 4.5,
-  steerMaxDist        = 35.0,
-  allySepDist         = 2.2,
-  unstuckSpeed        = 0.6,
-  advanceGraceMs      = 1800,
+  steerEnabled          = true,
+  steerMinDist          = 4.5,
+  steerMaxDist          = 35.0,
+  allySepDist           = 2.2,
+  unstuckSpeed          = 0.6,
+  advanceGraceMs        = 1800,
 
   -- Commander BT Formation System
-  cmdEnabled             = true,
-  cmdVerboseLog          = true,  -- Detailed [AI-ENH][CMD] logs for elections, INT scaling, BT transitions & orders
-  cmdMinTickMs           = 1000,  -- Fastest BT evaluation interval (high INT)
-  cmdMaxTickMs           = 5000,  -- Slowest BT evaluation interval (low INT / sergeant)
-  cmdMinStalemateMs      = 15000, -- Shortest stalemate tolerance (high INT)
-  cmdMaxStalemateMs      = 40000, -- Longest stalemate tolerance (low INT)
-  cmdMinTransferDelayMs  = 2000,  -- Shortest hesitation on command transfer (high INT)
-  cmdMaxTransferDelayMs  = 6000,  -- Longest hesitation on command transfer (low INT)
-  cmdBaseSpotRadius      = 65.0,  -- Base non-omniscient spotting radius (m)
-  cmdMaxSpotRadius       = 140.0, -- Max spotting radius for high INT commanders (m)
-  cmdMeleeCloseDist      = 28.0,  -- Gap threshold where commander orders Charge
-  cmdInterventionCdMs    = 6000,  -- Minimum cooldown between BT order overrides
-  cmdStatTacticsWeight   = 0.60,  -- Weight for Tactics when ranking lord command stat
-  cmdStatIntWeight       = 0.40,  -- Weight for INT when ranking lord command stat
-  cmdIntRef              = 30,    -- Floor/running-max reference INT ceiling for scaling (auto-calibrated upward)
+  cmdEnabled            = true,
+  cmdVerboseLog         = true,  -- Detailed [AI-ENH][CMD] logs for elections, INT scaling, BT transitions & orders
+  cmdMinTickMs          = 1000,  -- Fastest BT evaluation interval (high INT)
+  cmdMaxTickMs          = 5000,  -- Slowest BT evaluation interval (low INT / sergeant)
+  cmdMinStalemateMs     = 15000, -- Shortest stalemate tolerance (high INT)
+  cmdMaxStalemateMs     = 40000, -- Longest stalemate tolerance (low INT)
+  cmdMinTransferDelayMs = 2000,  -- Shortest hesitation on command transfer (high INT)
+  cmdMaxTransferDelayMs = 6000,  -- Longest hesitation on command transfer (low INT)
+  cmdBaseSpotRadius     = 65.0,  -- Base non-omniscient spotting radius (m)
+  cmdMaxSpotRadius      = 140.0, -- Max spotting radius for high INT commanders (m)
+  cmdMeleeCloseDist     = 28.0,  -- Gap threshold where commander orders Charge
+  cmdInterventionCdMs   = 6000,  -- Minimum cooldown between BT order overrides
+  cmdStatTacticsWeight  = 0.60,  -- Weight for Tactics when ranking lord command stat
+  cmdStatIntWeight      = 0.40,  -- Weight for INT when ranking lord command stat
+  cmdIntRef             = 30,    -- Floor/running-max reference INT ceiling for scaling (auto-calibrated upward)
 }
 
 math.randomseed(math.floor(getTime()))
@@ -152,26 +152,26 @@ end
 
 ---------------------------------------------------------------- ALWAYS-ON DIAGNOSTICS & ERROR TRACKING
 local _diag = {
-  lastFlushMs   = 0,
-  fastTicks     = 0,
-  tacTicks      = 0,
-  aliveBots     = 0,
-  blocks        = 0,
-  kicks         = 0,
-  kickFail      = 0,
-  kickDodges    = 0,
-  feints        = 0,
-  sideDodges    = 0,
-  nudges        = 0,
-  steers        = 0,
-  steerBad      = 0,
-  cmdEvals      = 0,
-  cmdOrders     = 0,
-  cmdElections  = 0,
-  errors        = 0,
-  steerSamples  = 0,
-  firstLogged   = {},
-  errorLogged   = {},
+  lastFlushMs  = 0,
+  fastTicks    = 0,
+  tacTicks     = 0,
+  aliveBots    = 0,
+  blocks       = 0,
+  kicks        = 0,
+  kickFail     = 0,
+  kickDodges   = 0,
+  feints       = 0,
+  sideDodges   = 0,
+  nudges       = 0,
+  steers       = 0,
+  steerBad     = 0,
+  cmdEvals     = 0,
+  cmdOrders    = 0,
+  cmdElections = 0,
+  errors       = 0,
+  steerSamples = 0,
+  firstLogged  = {},
+  errorLogged  = {},
 }
 
 local function diagReset()
@@ -496,16 +496,16 @@ local function autoCalibrateStats(aliveAgents)
     end
   end
 
-  local newProfRef = math.max(CFG.profRef, math.floor(maxProf * 0.90))
-  local newLvlRef  = math.max(CFG.levelRef, math.floor(maxLvl * 0.95))
-  local newIntRef  = math.max(CFG.cmdIntRef, maxInt)
+  local newProfRef   = math.max(CFG.profRef, math.floor(maxProf * 0.90))
+  local newLvlRef    = math.max(CFG.levelRef, math.floor(maxLvl * 0.95))
+  local newIntRef    = math.max(CFG.cmdIntRef, maxInt)
 
   local troopChanged = (newProfRef > CFG.profRef) or (newLvlRef > CFG.levelRef)
   local intChanged   = (newIntRef > CFG.cmdIntRef)
 
   if troopChanged then
-    CFG.profRef  = newProfRef
-    CFG.levelRef = newLvlRef
+    CFG.profRef           = newProfRef
+    CFG.levelRef          = newLvlRef
     skillCache, heroCache = {}, {}
   end
   if intChanged then
@@ -631,10 +631,14 @@ end
 
 local function getPlayerAgent()
   if type(game.get_player_agent_no) ~= "function" then return -1 end
-  local ok = pcall(game.get_player_agent_no, 0)
-  if not ok then return -1 end
-  local p = game.reg[0]
-  if p and p >= 0 then return p end
+  local ok, ret = pcall(game.get_player_agent_no, 0)
+  if ok and type(ret) == "number" and ret >= 0 then
+    return ret
+  end
+  if ok and type(game.reg) == "table" then
+    local p = game.reg[0]
+    if type(p) == "number" and p >= 0 then return p end
+  end
   return -1
 end
 
@@ -652,6 +656,60 @@ local function isPlayerConscious()
   if p < 0 then return false end
   if game.agent_is_active and not game.agent_is_active(p) then return false end
   return isAlive(p)
+end
+
+-- Diagnostic probe for player agent / team detection
+local _playerProbe = {
+  logged = false,
+  rawRet = nil,
+  reg0   = nil,
+  pAgent = -999,
+  pTeam  = -999,
+}
+
+local function probePlayerState(teamMap, reason)
+  local hasFn = (type(game.get_player_agent_no) == "function")
+  local ok, rawRet = false, nil
+  if hasFn then
+    ok, rawRet = pcall(game.get_player_agent_no, 0)
+  end
+  local reg0    = (type(game.reg) == "table") and game.reg[0] or nil
+  local pAgent  = getPlayerAgent()
+  local pActive = (pAgent >= 0) and (not game.agent_is_active or game.agent_is_active(pAgent)) or false
+  local pTeam   = -1
+  if pAgent >= 0 and pActive then
+    local okT, t = pcall(game.agent_get_team, 0, pAgent)
+    if okT and type(t) == "number" then pTeam = t end
+  end
+
+  local changed = (not _playerProbe.logged)
+      or (_playerProbe.pAgent ~= pAgent)
+      or (_playerProbe.pTeam ~= pTeam)
+      or (_playerProbe.rawRet ~= rawRet)
+
+  if not changed then return end
+
+  _playerProbe.logged       = true
+  _playerProbe.rawRet       = rawRet
+  _playerProbe.reg0         = reg0
+  _playerProbe.pAgent       = pAgent
+  _playerProbe.pTeam        = pTeam
+
+  local teamList, teamMatch = {}, false
+  for tid in pairs(teamMap) do
+    teamList[#teamList + 1] = tostring(tid)
+    if tid == pTeam then teamMatch = true end
+  end
+  table.sort(teamList)
+
+  safeLog(string.format(
+    "[AI-ENH][PPROBE] reason=%s ok=%s rawRet=%s(%s) reg0=%s(%s) pAgent=%s active=%s pTeam=%d teams=[%s] match=%s",
+    tostring(reason), tostring(ok),
+    tostring(rawRet), type(rawRet),
+    tostring(reg0), type(reg0),
+    tostring(pAgent), tostring(pActive),
+    pTeam, table.concat(teamList, ","), tostring(teamMatch)
+  ))
 end
 
 ---------------------------------------------------------------- AUTO TEAM RELATION CHECKER (WITH CACHE)
@@ -713,6 +771,7 @@ local function resetBattleState()
   cmdState          = {}
   teamRelationCache = {}
   calibrated        = false -- Re-check each battle while keeping running-max CFG ceilings
+  _playerProbe      = { logged = false, rawRet = nil, reg0 = nil, pAgent = -999, pTeam = -999 }
   diagReset()
 end
 
@@ -778,7 +837,7 @@ local MORDR_FOLLOW  = 1
 local MORDR_CHARGE  = 3
 local MORDR_ADVANCE = 7
 
-local ORDER_NAMES = {
+local ORDER_NAMES   = {
   [0] = "HOLD",
   [1] = "FOLLOW",
   [2] = "STAND_GROUND",
@@ -795,8 +854,8 @@ local function getCommandScore(troop)
   local lvlVal = getTroopLevel(troop)
   -- Blend Tactics (0..10 scaled to ~0..30) + INT + tiny level tie-breaker
   local score = (tacVal * 3.0) * CFG.cmdStatTacticsWeight
-              + intVal * CFG.cmdStatIntWeight
-              + (lvlVal * 0.05)
+      + intVal * CFG.cmdStatIntWeight
+      + (lvlVal * 0.05)
   return score, intVal, tacVal
 end
 
@@ -879,8 +938,8 @@ local function getOrInitCmdState(t, now)
       commanderRole      = "NONE", -- MARSHAL | LORD | COMPANION | SERGEANT_BOT | PLAYER | CHARGE_YIELD
       profile            = nil,
       btState            = "INIT",
-      sergeantUsed       = false,  -- Guarantees non-hero fallback runs at most ONCE
-      chargeIssued       = false,  -- Guarantees final Charge fallback fires ONCE then yields
+      sergeantUsed       = false, -- Guarantees non-hero fallback runs at most ONCE
+      chargeIssued       = false, -- Guarantees final Charge fallback fires ONCE then yields
       yielded            = false,
       lastEvalMs         = 0,
       transferUntilMs    = 0,
@@ -972,7 +1031,7 @@ local function electCommander(st, teamAgents, isAllyTeam, isPlayerOwnTeam, now, 
     if #marshals > 0 then
       chosen = marshals[1]
       role   = "MARSHAL"
-    -- 2. If player is conscious, only yield command to a lord with strictly higher stat than the player
+      -- 2. If player is conscious, only yield command to a lord with strictly higher stat than the player
     elseif playerAlive then
       if #lords > 0 and lords[1].score > playerScore then
         chosen = lords[1]
@@ -990,7 +1049,7 @@ local function electCommander(st, teamAgents, isAllyTeam, isPlayerOwnTeam, now, 
         ))
         return
       end
-    -- 3. Player is unconscious: highest-stat lord -> party companion -> sergeant bot (if formation held, once) -> CHARGE
+      -- 3. Player is unconscious: highest-stat lord -> party companion -> sergeant bot (if formation held, once) -> CHARGE
     else
       if #lords > 0 then
         chosen = lords[1]
@@ -1002,8 +1061,8 @@ local function electCommander(st, teamAgents, isAllyTeam, isPlayerOwnTeam, now, 
         local holding, sampleOrd = isTeamHoldingFormation(st.team)
         if holding and not st.sergeantUsed and bestBot then
           st.sergeantUsed = true
-          chosen = bestBot
-          role   = "SERGEANT_BOT"
+          chosen          = bestBot
+          role            = "SERGEANT_BOT"
           cmdLog(string.format(
             "ELECT team=%d (%s) player UNCONSCIOUS, formation maintained (ord=%s) -> promoting SERGEANT_BOT once",
             st.team, reason, tostring(sampleOrd)
@@ -1038,8 +1097,8 @@ local function electCommander(st, teamAgents, isAllyTeam, isPlayerOwnTeam, now, 
       role   = "LORD"
     elseif not st.sergeantUsed and bestBot then
       st.sergeantUsed = true
-      chosen = bestBot
-      role   = "SERGEANT_BOT"
+      chosen          = bestBot
+      role            = "SERGEANT_BOT"
     else
       st.commanderAgent = -1
       st.commanderTroop = -1
@@ -1061,7 +1120,7 @@ local function electCommander(st, teamAgents, isAllyTeam, isPlayerOwnTeam, now, 
   end
 
   if chosen then
-    local prof = getCommanderProfile(chosen.troop, role == "SERGEANT_BOT")
+    local prof        = getCommanderProfile(chosen.troop, role == "SERGEANT_BOT")
     st.commanderAgent = chosen.a
     st.commanderTroop = chosen.troop
     st.commanderRole  = role
@@ -1145,10 +1204,10 @@ local function buildBlackboard(st, myAgents, enemyAgents, pos, now)
   if meleeContact then
     st.lastCasualtyMs = now
   end
-  st.lastMyCnt    = curMyCnt
-  st.lastEnemyCnt = curEnCnt
+  st.lastMyCnt              = curMyCnt
+  st.lastEnemyCnt           = curEnCnt
 
-  local stalemateSec = (now - st.lastCasualtyMs) / 1000.0
+  local stalemateSec        = (now - st.lastCasualtyMs) / 1000.0
   local underRangedPressure = (enemyRangedNear >= 3 and minGap > CFG.cmdMeleeCloseDist and stalemateSec >= 8.0)
 
   return {
@@ -1365,12 +1424,15 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
                 local chk = game.preg[2].o
                 if math.abs(chk.x - wx) > 0.1 or math.abs(chk.y - wy) > 0.1 then
                   _diag.steerBad = _diag.steerBad + 1
-                  diagEvent("steer_bad", string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk.y))
+                  diagEvent("steer_bad",
+                    string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk
+                      .y))
                 end
                 _diag.steers = _diag.steers + 1
                 if CFG.debug_messages and _diag.steerSamples < 6 then
                   _diag.steerSamples = _diag.steerSamples + 1
-                  safeLog(string.format("[AI-ENH][STEER] agent=%d at=(%.1f,%.1f) dest=(%.1f,%.1f) enemy=(%.1f,%.1f) enemyDist=%.1f",
+                  safeLog(string.format(
+                    "[AI-ENH][STEER] agent=%d at=(%.1f,%.1f) dest=(%.1f,%.1f) enemy=(%.1f,%.1f) enemyDist=%.1f",
                     a, ax, ay, wx, wy, pos[t][1], pos[t][2], d))
                 end
                 game.agent_set_scripted_destination(a, 2, 1, 0)
@@ -1664,8 +1726,16 @@ local function onTacticalTick(tmpl)
       alive[#alive + 1] = a
     end
   end
+
   _diag.aliveBots = #alive
   if #alive == 0 then return true end
+
+  local teamMap = {}
+  for _, a in ipairs(alive) do
+    if team[a] ~= nil then teamMap[team[a]] = true end
+  end
+  probePlayerState(teamMap, (_diag.tacTicks == 1) and "first_tac_tick" or "change")
+
   if not calibrated then autoCalibrateStats(alive) end
   local grid = buildSpatialGrid(alive, pos)
   updateCommanderBT(tmpl, alive, pos, team, now)
