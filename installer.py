@@ -57,12 +57,11 @@ class InstallerApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("AI Enhancement Installer (WSE2)")
-        self.geometry("540x270")
+        self.geometry("540x240")
         self.resizable(False, False)
 
         self.modules_dir_var = tk.StringVar()
         self.module_var = tk.StringVar()
-        self.backup_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="Ready to install.")
 
         self._build_ui()
@@ -112,13 +111,6 @@ class InstallerApp(tk.Tk):
         )
         self.mod_combo.pack(fill="x", pady=(2, 0))
         self.mod_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_module_state())
-
-        # Options
-        ttk.Checkbutton(
-            self,
-            text="Backup existing main.lua / msfiles (.bak) before overwriting",
-            variable=self.backup_var,
-        ).pack(anchor="w", padx=14, pady=(6, 4))
 
         # Status & buttons
         btn_frame = ttk.Frame(self)
@@ -234,8 +226,6 @@ class InstallerApp(tk.Tk):
             for filename in FILES_TO_INSTALL:
                 src = resource_path(filename)
                 dst = target_lua_dir / filename
-                if self.backup_var.get() and dst.is_file():
-                    shutil.copy2(dst, dst.with_suffix(dst.suffix + ".bak"))
                 shutil.copy2(src, dst)
 
             # Copy folders and all their contents recursively
@@ -243,11 +233,6 @@ class InstallerApp(tk.Tk):
                 src_dir = resource_path(foldername)
                 dst_dir = target_lua_dir / foldername
                 if dst_dir.is_dir():
-                    if self.backup_var.get():
-                        bak_dir = target_lua_dir / f"{foldername}.bak"
-                        if bak_dir.is_dir():
-                            shutil.rmtree(bak_dir)
-                        shutil.copytree(dst_dir, bak_dir)
                     shutil.rmtree(dst_dir)
                 shutil.copytree(src_dir, dst_dir)
         except Exception as exc:
