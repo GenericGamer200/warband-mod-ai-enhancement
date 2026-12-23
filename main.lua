@@ -624,9 +624,33 @@ local function getMovementOrder(t, div)
   return nil
 end
 
-local function isChargingOrder(t, div)
+-- Order constants (Warband Native / WSE2 standard)
+local MORDR_HOLD         = (game.const and game.const.mordr_hold) or 0
+local MORDR_FOLLOW       = (game.const and game.const.mordr_follow) or 1
+local MORDR_STAND_GROUND = (game.const and game.const.mordr_stand_ground) or 2
+local MORDR_CHARGE       = (game.const and game.const.mordr_charge) or 3
+local MORDR_STAND_CLOSER = (game.const and game.const.mordr_stand_closer) or 4
+local MORDR_SPREAD_OUT   = (game.const and game.const.mordr_spread_out) or 5
+local MORDR_FALL_BACK    = (game.const and game.const.mordr_fall_back) or 6
+local MORDR_ADVANCE      = (game.const and game.const.mordr_advance) or 7
+local MORDR_RETREAT      = (game.const and game.const.mordr_retreat) or 8
+
+local function isDivisionCharging(t, div, spd)
   local ord = getMovementOrder(t, div)
-  return ord == 3 -- mordr_charge
+
+  -- 1. Native & standard mods: explicit Charge order (F1 -> F3)
+  if ord == MORDR_CHARGE then
+    return true
+  end
+
+  -- 2. Viking Conquest, Perisno & FormAI/PBOD mods:
+  -- Formation scripts disguise a Charge as STAND_GROUND (2) while sprinting into melee
+  if ord == MORDR_STAND_GROUND and spd and spd >= 1.8 then
+    return true
+  end
+
+  -- Strictly blocked for HOLD (0), FOLLOW (1), STAND_CLOSER (4), SPREAD_OUT (5), FALL_BACK (6), ADVANCE (7), and RETREAT (8)
+  return false
 end
 
 local function getPlayerAgent()
@@ -831,13 +855,7 @@ local function isPeacefulMission(tmpl)
 end
 
 ---------------------------------------------------------------- COMMANDER BT FORMATION SYSTEM
--- Order constants (Warband Native / WSE2)
-local MORDR_HOLD    = 0
-local MORDR_FOLLOW  = 1
-local MORDR_CHARGE  = 3
-local MORDR_ADVANCE = 7
-
-local ORDER_NAMES   = {
+local ORDER_NAMES = {
   [0] = "HOLD",
   [1] = "FOLLOW",
   [2] = "STAND_GROUND",
@@ -1368,8 +1386,21 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
     if game.agent_is_non_player(a) and not nudging[a] and not dodges[a] then
       local tTeam = team[a]
       local div = (type(game.agent_get_division) == "function") and game.agent_get_division(0, a) or -1
+      local ord = getMovementOrder(tTeam, div)
+      game.agent_get_speed(1, a)
+      local spd = math.sqrt((game.preg[1].o.x) ^ 2 + (game.preg[1].o.y) ^ 2)
+      local isChg = isDivisionCharging(tTeam, div, spd)
+      diagEvent(
+        "steer_gate_" .. tostring(tTeam) .. "_" .. tostring(div),
+        string.format(
+          "STEER_GATE team=%s pTeam=%s div=%s ord=%s isCharge=%s isArch=%s hasDivFn=%s",
+          tostring(tTeam), tostring(playerTeam), tostring(div),
+          tostring(ord), tostring(isChg), tostring(isArcher(a)),
+          tostring(type(game.agent_get_division) == "function")
+        )
+      )
       -- Never steer archers or override non-charging player/formation divisions
-      if isArcher(a) or (tTeam == playerTeam and not isChargingOrder(tTeam, div)) or not isChargingOrder(tTeam, div) then
+      if isArcher(a) or not isChg then
         lastTargetDist[a] = nil
         lastMovingMs[a]   = nil
         stuckSide[a]      = nil
@@ -1380,8 +1411,6 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
           local dx, dy = pos[t][1] - ax, pos[t][2] - ay
           local d = math.sqrt(dx * dx + dy * dy)
           if d > CFG.steerMinDist and d < CFG.steerMaxDist then
-            game.agent_get_speed(1, a)
-            local spd = math.sqrt((game.preg[1].o.x) ^ 2 + (game.preg[1].o.y) ^ 2)
             local isMoving = (spd >= CFG.unstuckSpeed)
             if isMoving then
               lastMovingMs[a] = now
