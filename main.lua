@@ -2,7 +2,6 @@
 -- AI Enhancement: Utility AI + Action Sequences + Combat BT + Gang-Up Limiter
 --                 + O(N) Spatial Grid + Commander BT Formation System
 --                 + Auto Team Relation Checker (Allied Lord Support)
--- Standalone build for WSE2 (no msfiles or gui.lua required)
 
 ---------------------------------------------------------------- WSE2 SAFETY SHIMS
 if type(game) == "table" and type(game.agentsIt) == "function" then
@@ -72,71 +71,71 @@ end
 
 ---------------------------------------------------------------- CONFIG (EDIT HERE)
 local CFG = {
-  enabled               = true,
-  debug_messages        = false, -- Verbose logs only (API scan, probe, steer samples)
-  diagIntervalMs        = 5000,  -- Stats interval when debug_messages = true
-  telemetryIntervalMs   = 15000, -- Clean stats interval even when debug_messages = false
+  enabled               = true,  -- Master switch for the whole mod; on to enable AI changes, off to disable everything
+  debug_messages        = false, -- Extra verbose logging in rgl_log; on for deep debugging, off for clean logs
+  diagIntervalMs        = 5000,  -- Stats log delay while debug_messages is on; raise for fewer logs, lower for more frequent logs
+  telemetryIntervalMs   = 15000, -- Stats log delay during normal play; raise for fewer logs, lower for more frequent logs
 
-  fastTick              = 0.05,  -- 20 Hz: Combat BT reflexes (block, kick dodge, action-sequence execution)
-  tacticalTick          = 0.20,  -- 5 Hz: Gang-up limiter + Utility AI + steering + Commander BT
+  fastTick              = 0.05,  -- How often bots check blocks, kicks, and dodges (sec); raise for better FPS, lower for faster reflexes
+  tacticalTick          = 0.20,  -- How often gang-up, Utility AI, steering, and commander run (sec); raise for better FPS, lower for faster reactions
 
-  eliteMinSkill         = 0.40,
+  eliteMinSkill         = 0.40,  -- Skill score needed to use feints and side dodges; raise so fewer bots are elite, lower so more bots are elite
 
   -- Gang-up limiter
-  reach                 = 3.5,
-  cap                   = 3,
-  searchDist            = 5.5,
-  nudgeMs               = 450,
+  reach                 = 3.5,            -- Distance where bots count as attacking a target (m); raise to limit from farther out, lower for closer crowding
+  cap                   = 3,              -- Max bots allowed to dogpile one target; raise for more swarming, lower for cleaner duels
+  searchDist            = 5.5,            -- Range to look for a new target when redirecting (m); raise to redirect farther, lower to keep bots nearby
+  nudgeMs               = 450,            -- Time a redirected bot stays nudged toward the new target (ms); raise for longer push, lower for quicker release
 
-  profRef               = 200,
-  levelRef              = 40,
-  profWeight            = 0.75,
+  profRef               = 200,            -- Weapon proficiency equal to 100% skill (auto-raised); raise to make bots scale lower, lower to make bots scale higher
+  levelRef              = 40,             -- Troop level equal to 100% skill (auto-raised); raise to make bots scale lower, lower to make bots scale higher
+  profWeight            = 0.75,           -- How much proficiency vs level affects skill; raise to favor proficiency, lower to favor level
 
-  blockReach            = 2.6,
-  blockMs               = 400,
-  reactChance           = { 0.80, 0.97 },
-  reactMs               = { 260, 100 },
-  dirAccuracy           = { 0.96, 0.98 },
-  jitter                = 0.15,
-  kickDodgeDist         = 1.65,
-  kickDodgeMs           = 220,
-  kickDodgeCdMs         = 2400,
+  blockReach            = 2.6,            -- Max distance where bots react with a block (m); raise for earlier blocks, lower for closer-only blocks
+  blockMs               = 400,            -- How long a bot holds a block (ms); raise for longer guard, lower for shorter guard
+  reactChance           = { 0.80, 0.97 }, -- {min, max} chance to attempt a block by skill; raise for tougher defense, lower for easier hits
+  reactMs               = { 260, 100 },   -- {min, max} delay before blocking by skill (ms); raise for slower defense, lower for faster defense
+  dirAccuracy           = { 0.96, 0.98 }, -- {min, max} chance to block the right direction by skill; raise for tighter blocks, lower for more mistakes
+  jitter                = 0.15,           -- Random variation on block timing; raise for less predictable bots, lower for more consistent bots
+  kickDodgeDist         = 1.65,           -- Max distance where bots dodge an incoming kick (m); raise for wider triggers, lower for point-blank only
+  kickDodgeMs           = 220,            -- How long a kick-dodge sidestep lasts (ms); raise for wider dodges, lower for shorter hops
+  kickDodgeCdMs         = 2400,           -- Cooldown between kick dodges (ms); raise for rarer dodges, lower for more frequent dodges
 
-  enableKick            = true,
-  enableFeint           = true,
-  enableSideDodge       = true,
-  kickReach             = 1.65,
-  kickLockMs            = 550,
-  kickCooldownMs        = 2800,
-  feintHoldMs           = 190,
-  feintCooldownMs       = 2200,
-  sideDodgeDist         = 130,
-  sideDodgeMs           = 350,
-  sideDodgeCdMs         = 2600,
+  enableKick            = true,           -- Allows bots to kick turtling enemies; on for kick breaks, off to disable bot kicks
+  enableFeint           = true,           -- Allows elite bots to feint attacks; on for feints, off to disable bot feints
+  enableSideDodge       = true,           -- Allows elite bots to sidestep pressure; on for side dodges, off to disable side dodges
+  kickReach             = 1.65,           -- Max distance where bots try to kick (m); raise for earlier kicks, lower for closer kicks
+  kickLockMs            = 550,            -- Delay after kicking before the follow-up slash (ms); raise for slower follow-ups, lower for faster follow-ups
+  kickCooldownMs        = 2800,           -- Cooldown between bot kicks (ms); raise for rarer kicks, lower for more frequent kicks
+  feintHoldMs           = 190,            -- How long a bot holds a fake windup (ms); raise for slower feints, lower for snappier feints
+  feintCooldownMs       = 2200,           -- Cooldown between bot feints (ms); raise for rarer feints, lower for more frequent feints
+  sideDodgeDist         = 130,            -- Sideways step distance for elite dodge (cm); raise for wider dodges, lower for tighter dodges
+  sideDodgeMs           = 350,            -- How long a side dodge movement lasts (ms); raise for longer dodges, lower for shorter dodges
+  sideDodgeCdMs         = 2600,           -- Cooldown between side dodges (ms); raise for rarer dodges, lower for more frequent dodges
 
-  steerEnabled          = true,
-  steerMinDist          = 4.5,
-  steerMaxDist          = 35.0,
-  allySepDist           = 2.2,
-  unstuckSpeed          = 0.6,
-  advanceGraceMs        = 1800,
+  steerEnabled          = true,           -- Spreads charging bots around allies; on for smoother charges, off for vanilla clumping
+  steerMinDist          = 4.5,            -- Distance to stop steering near an enemy (m); raise to release earlier, lower to steer closer
+  steerMaxDist          = 35.0,           -- Max distance to start steering toward an enemy (m); raise to steer farther out, lower for closer only
+  allySepDist           = 2.2,            -- Personal space kept from nearby allies while steering (m); raise for looser spacing, lower for tighter spacing
+  unstuckSpeed          = 0.6,            -- Minimum speed considered moving (m/s); raise to trigger unstuck sooner, lower to trigger less often
+  advanceGraceMs        = 1800,           -- Time a stopped bot keeps trying to sidestep allies (ms); raise for longer retries, lower for shorter retries
 
   -- Commander BT Formation System
-  cmdEnabled            = true,
-  cmdVerboseLog         = true,  -- Detailed [AI-ENH][CMD] logs for elections, INT scaling, BT transitions & orders
-  cmdMinTickMs          = 1000,  -- Fastest BT evaluation interval (high INT)
-  cmdMaxTickMs          = 5000,  -- Slowest BT evaluation interval (low INT / sergeant)
-  cmdMinStalemateMs     = 15000, -- Shortest stalemate tolerance (high INT)
-  cmdMaxStalemateMs     = 40000, -- Longest stalemate tolerance (low INT)
-  cmdMinTransferDelayMs = 2000,  -- Shortest hesitation on command transfer (high INT)
-  cmdMaxTransferDelayMs = 6000,  -- Longest hesitation on command transfer (low INT)
-  cmdBaseSpotRadius     = 65.0,  -- Base non-omniscient spotting radius (m)
-  cmdMaxSpotRadius      = 140.0, -- Max spotting radius for high INT commanders (m)
-  cmdMeleeCloseDist     = 28.0,  -- Gap threshold where commander orders Charge
-  cmdInterventionCdMs   = 6000,  -- Minimum cooldown between BT order overrides
-  cmdStatTacticsWeight  = 0.60,  -- Weight for Tactics when ranking lord command stat
-  cmdStatIntWeight      = 0.40,  -- Weight for INT when ranking lord command stat
-  cmdIntRef             = 30,    -- Floor/running-max reference INT ceiling for scaling (auto-calibrated upward)
+  cmdEnabled            = true,  -- Master switch for Commander BT; on for leader handoffs and stalemate breaks, off to leave vanilla/mods alone
+  cmdVerboseLog         = true,  -- Logs commander elections, INT scaling, and orders; on for detailed logs, off for quiet logs
+  cmdMinTickMs          = 1000,  -- Fastest commander check rate for high INT (ms); raise for slower checks, lower for faster reactions
+  cmdMaxTickMs          = 5000,  -- Slowest commander check rate for low INT (ms); raise for slower checks, lower for faster reactions
+  cmdMinStalemateMs     = 15000, -- Shortest wait before high INT breaks a stalemate (ms); raise for more patience, lower to attack sooner
+  cmdMaxStalemateMs     = 40000, -- Longest wait before low INT breaks a stalemate (ms); raise for more patience, lower to attack sooner
+  cmdMinTransferDelayMs = 2000,  -- Shortest pause when high INT takes over command (ms); raise for longer delay, lower for quicker takeover
+  cmdMaxTransferDelayMs = 6000,  -- Longest pause when low INT takes over command (ms); raise for longer delay, lower for quicker takeover
+  cmdBaseSpotRadius     = 65.0,  -- Spotting range for low INT commanders (m); raise to spot enemies farther out, lower for shorter vision
+  cmdMaxSpotRadius      = 140.0, -- Spotting range for high INT commanders (m); raise to spot enemies farther out, lower for shorter vision
+  cmdMeleeCloseDist     = 28.0,  -- Enemy distance that triggers a Charge order (m); raise to charge earlier, lower to hold longer
+  cmdInterventionCdMs   = 6000,  -- Minimum wait between commander order overrides (ms); raise for fewer overrides, lower for quicker re-orders
+  cmdStatTacticsWeight  = 0.60,  -- How much Tactics counts when picking a leader; raise to favor Tactics, lower to favor INT
+  cmdStatIntWeight      = 0.40,  -- How much INT counts when picking a leader; raise to favor INT, lower to favor Tactics
+  cmdIntRef             = 30,    -- INT value treated as 100% scaling ceiling (auto-raised); raise to slow scaling, lower to boost scaling
 }
 
 math.randomseed(math.floor(getTime()))
@@ -1913,5 +1912,5 @@ end
 
 ---------------------------------------------------------------- MAIN MENU ANNOUNCEMENT
 if type(game) == "table" and type(game.display_message) == "function" then
-  pcall(game.display_message, "AI Enhancement: Loaded", 0x55FF55)
+  pcall(game.display_message, "AI Enhancement: Loaded (V 1.0.0)", 0x55FF55)
 end
