@@ -1,4 +1,0 @@
-{
-  "runtime.version": "LuaJIT",
-  "diagnostics.globals": ["game", "log_rgl", "vector3", "getTime", "printf", "_print", "mkdir", "rmdir", "lsdir"]
-}

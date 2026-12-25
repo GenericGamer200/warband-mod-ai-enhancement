@@ -2,6 +2,7 @@
 -- AI Enhancement: Utility AI + Action Sequences + Combat BT + Gang-Up Limiter
 --                 + O(N) Spatial Grid + Commander BT Formation System
 --                 + Auto Team Relation Checker (Allied Lord Support)
+--                 + Safe Active-Agent Guard & Mission Transition Auto-Reset
 
 ---------------------------------------------------------------- WSE2 SAFETY SHIMS
 if type(game) == "table" and type(game.agentsIt) == "function" then
@@ -35,8 +36,25 @@ local function getAgentId(ag)
   return nil
 end
 
+-- Safe active check (MUST run before engine-level agent_* opcodes like 1702/1732/1735
+-- to prevent WSE2 SCRIPT ERROR: Invalid Agent ID spam in rgl_log.txt)
+local function isActiveAgent(a, ag)
+  if type(a) ~= "number" or a < 0 then return false end
+  if type(ag) ~= "number" and ag ~= nil and type(ag.isActive) == "function" then
+    local ok, res = pcall(function() return ag:isActive() end)
+    if ok then return res == true end
+  end
+  if type(game) == "table" and type(game.agent_is_active) == "function" then
+    local ok, res = pcall(game.agent_is_active, a)
+    if ok then return res == true or res == 1 end
+    return false
+  end
+  return true
+end
+
 -- Safe human check (handles both WSE2 Agent userdata and numeric agent IDs)
 local function isHuman(a, ag)
+  if not isActiveAgent(a, ag) then return false end
   if type(ag) ~= "number" and ag ~= nil and type(ag.isHuman) == "function" then
     return ag:isHuman() == true
   end
@@ -55,6 +73,7 @@ end
 
 -- Safe alive check (handles both WSE2 Agent userdata and numeric agent IDs)
 local function isAlive(a, ag)
+  if not isActiveAgent(a, ag) then return false end
   if type(ag) ~= "number" and ag ~= nil and type(ag.isAlive) == "function" then
     return ag:isAlive() == true
   end
@@ -69,7 +88,7 @@ local function isAlive(a, ag)
   return false
 end
 
----------------------------------------------------------------- CONFIG (EDIT HERE)
+---------------------------------------------------------------- user configurable (EDIT HERE)
 local CFG = {
   enabled               = true,  -- Master switch for the whole mod; on to enable AI changes, off to disable everything
   debug_messages        = false, -- Extra verbose logging in rgl_log; on for deep debugging, off for clean logs
@@ -137,6 +156,8 @@ local CFG = {
   cmdStatIntWeight      = 0.40,  -- How much INT counts when picking a leader; raise to favor INT, lower to favor Tactics
   cmdIntRef             = 30,    -- INT value treated as 100% scaling ceiling (auto-raised); raise to slow scaling, lower to boost scaling
 }
+
+---------------------------------------------------------------- end of user configurable
 
 math.randomseed(math.floor(getTime()))
 
@@ -592,6 +613,7 @@ local function getSkill(agent)
   return s, isHero
 end
 local function isKicking(agent)
+  if not isActiveAgent(agent) then return false end
   local anim0 = game.agent_get_animation(0, agent, 0)
   return (anim0 and KICK_ANIMS[anim0]) or false
 end
@@ -604,11 +626,12 @@ local function getDist(a, b)
   return math.sqrt(dx * dx + dy * dy)
 end
 local function isFootBot(a)
-  return isHuman(a) and isAlive(a)
+  return isActiveAgent(a) and isHuman(a) and isAlive(a)
       and game.agent_is_non_player(a) and (game.agent_get_horse(0, a) or -1) < 0
 end
 
 local function isArcher(a)
+  if not isActiveAgent(a) then return false end
   if type(game.agent_get_class) == "function" then
     local ok, cls = pcall(game.agent_get_class, 0, a)
     if ok and cls == 1 then return true end -- grc_archers = 1
@@ -652,6 +675,18 @@ local function isDivisionCharging(t, div, spd)
   return false
 end
 
+local function getMissionTimerMs(fallbackNow)
+  if type(game) == "table" and type(game.store_mission_timer_a_msec) == "function" then
+    local ok, t = pcall(game.store_mission_timer_a_msec, 0)
+    if ok and type(t) == "number" then return t end
+  end
+  if type(game) == "table" and type(game.store_mission_timer_a) == "function" then
+    local ok, t = pcall(game.store_mission_timer_a, 0)
+    if ok and type(t) == "number" then return t * 1000 end
+  end
+  return fallbackNow
+end
+
 local function getPlayerAgent()
   if type(game.get_player_agent_no) ~= "function" then return -1 end
   local ok, ret = pcall(game.get_player_agent_no, 0)
@@ -667,7 +702,7 @@ end
 
 local function getPlayerTeam()
   local p = getPlayerAgent()
-  if p >= 0 and (not game.agent_is_active or game.agent_is_active(p)) then
+  if p >= 0 and isActiveAgent(p) then
     local ok, t = pcall(game.agent_get_team, 0, p)
     if ok and type(t) == "number" then return t end
   end
@@ -676,8 +711,7 @@ end
 
 local function isPlayerConscious()
   local p = getPlayerAgent()
-  if p < 0 then return false end
-  if game.agent_is_active and not game.agent_is_active(p) then return false end
+  if p < 0 or not isActiveAgent(p) then return false end
   return isAlive(p)
 end
 
@@ -698,7 +732,7 @@ local function probePlayerState(teamMap, reason)
   end
   local reg0    = (type(game.reg) == "table") and game.reg[0] or nil
   local pAgent  = getPlayerAgent()
-  local pActive = (pAgent >= 0) and (not game.agent_is_active or game.agent_is_active(pAgent)) or false
+  local pActive = (pAgent >= 0) and isActiveAgent(pAgent) or false
   local pTeam   = -1
   if pAgent >= 0 and pActive then
     local okT, t = pcall(game.agent_get_team, 0, pAgent)
@@ -777,10 +811,15 @@ local lastMovingMs     = {}
 local lastTargetDist   = {}
 local missionAnnounced = false
 
+-- Mission fingerprint for automatic reset when TI_BEFORE_MISSION_START is skipped
+local _lastMissionTmpl = -1
+local _lastMissionTime = -1
+local _lastPlayerAgent = -1
+
 -- Commander BT per-team state
 local cmdState         = {}
 
-local function resetBattleState()
+local function resetBattleState(reason)
   nudging           = {}
   dodges            = {}
   pendingBlk        = {}
@@ -796,6 +835,34 @@ local function resetBattleState()
   calibrated        = false -- Re-check each battle while keeping running-max CFG ceilings
   _playerProbe      = { logged = false, rawRet = nil, reg0 = nil, pAgent = -999, pTeam = -999 }
   diagReset()
+  if reason then
+    safeLog("[AI-ENH][MISSION] AUTO-RESET reason=" .. tostring(reason))
+  end
+  return true
+end
+
+local function checkMissionTransition(tmpl, now)
+  local curMissionTime = getMissionTimerMs(now)
+  local pAgent = getPlayerAgent()
+  local reason = nil
+
+  if _lastMissionTmpl >= 0 and tmpl ~= _lastMissionTmpl then
+    reason = string.format("template_changed(%d->%d)", _lastMissionTmpl, tmpl)
+  elseif _lastMissionTime >= 0 and curMissionTime < _lastMissionTime then
+    reason = string.format("timer_rewind(%d->%d)", _lastMissionTime, curMissionTime)
+  elseif _lastPlayerAgent >= 0 and pAgent >= 0 and pAgent ~= _lastPlayerAgent then
+    reason = string.format("player_agent_changed(%d->%d)", _lastPlayerAgent, pAgent)
+  end
+
+  if reason then
+    resetBattleState(reason)
+  end
+
+  _lastMissionTmpl = tmpl
+  _lastMissionTime = curMissionTime
+  if pAgent >= 0 then
+    _lastPlayerAgent = pAgent
+  end
 end
 
 local function getPlan(a)
@@ -1011,7 +1078,7 @@ local function electCommander(st, teamAgents, isAllyTeam, isPlayerOwnTeam, now, 
 
   for i = 1, #teamAgents do
     local a = teamAgents[i]
-    if game.agent_is_non_player(a) and isAlive(a) then
+    if isActiveAgent(a) and game.agent_is_non_player(a) and isAlive(a) then
       local troop = game.agent_get_troop_id(0, a)
       local score, intVal, tacVal = getCommandScore(troop)
       if isHeroTroop(troop) then
@@ -1291,7 +1358,7 @@ local function updateCommanderBT(tmpl, alive, pos, team, now)
     if st.yielded and st.commanderRole == "CHARGE_YIELD" then
       -- Do nothing; respect engine / FormAI / PBOD
     else
-      -- Re-elect if no commander yet, or if current commander died/fell unconscious,
+      -- Re-elect if no commander yet, or if current commander died/went invalid,
       -- or if player regained/lost consciousness while ally side was assigned
       local needElection = false
       local electReason = ""
@@ -1304,7 +1371,10 @@ local function updateCommanderBT(tmpl, alive, pos, team, now)
           needElection = true
           electReason = "player_unconscious"
         end
-      elseif st.commanderAgent < 0 or not isAlive(st.commanderAgent) then
+      elseif st.commanderAgent < 0 or not isActiveAgent(st.commanderAgent) or not isAlive(st.commanderAgent) then
+        -- Self-heal stale commander ID immediately
+        st.commanderAgent = -1
+        st.commanderTroop = -1
         needElection = true
         electReason = "commander_down"
       end
@@ -1454,7 +1524,7 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
                   _diag.steerBad = _diag.steerBad + 1
                   diagEvent("steer_bad",
                     string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk
-                      .y))
+                    .y))
                 end
                 _diag.steers = _diag.steers + 1
                 if CFG.debug_messages and _diag.steerSamples < 6 then
@@ -1548,9 +1618,11 @@ end
 local function onFastTick(tmpl)
   if not CFG.enabled or isPeacefulMission(tmpl) then return true end
   local now = getTime()
+  checkMissionTransition(tmpl, now)
   _diag.fastTicks = _diag.fastTicks + 1
   for a, dInfo in pairs(dodges) do
-    local stopNow = (not isAlive(a)) or (now >= dInfo.expire)
+    local aliveNow = isActiveAgent(a) and isAlive(a)
+    local stopNow = (not aliveNow) or (now >= dInfo.expire)
     if not stopNow and dInfo.sx and dInfo.sy then
       game.agent_get_position(1, a)
       local cur = game.preg[1].o
@@ -1560,7 +1632,7 @@ local function onFastTick(tmpl)
       end
     end
     if stopNow then
-      if isAlive(a) and not nudging[a] then
+      if aliveNow and not nudging[a] then
         game.agent_clear_scripted_mode(a)
         game.agent_force_rethink(a)
       end
@@ -1569,7 +1641,7 @@ local function onFastTick(tmpl)
   end
   for ag in game.agentsIt() do
     local a = getAgentId(ag)
-    if a and isHuman(a, ag) and isAlive(a, ag) and (game.agent_get_horse(0, a) or -1) < 0 then
+    if a and isActiveAgent(a, ag) and isHuman(a, ag) and isAlive(a, ag) and (game.agent_get_horse(0, a) or -1) < 0 then
       local atk = game.agent_get_attack_action(0, a)
       local defAct = game.agent_get_defend_action(0, a)
       if defAct ~= 0 then
@@ -1617,7 +1689,7 @@ local function onFastTick(tmpl)
       end
       if game.agent_is_non_player(a) and not nudging[a] then
         local target = game.agent_ai_get_look_target(0, a)
-        if target and target >= 0 and isHuman(target) and isAlive(target) then
+        if target and target >= 0 and isActiveAgent(target) and isHuman(target) and isAlive(target) then
           if areTeamsEnemies(game.agent_get_team(0, a), game.agent_get_team(0, target)) then
             local sk = getSkill(a)
             local dist = getDist(a, target)
@@ -1724,6 +1796,7 @@ end
 local function onTacticalTick(tmpl)
   if not CFG.enabled or isPeacefulMission(tmpl) then return true end
   local now = getTime()
+  checkMissionTransition(tmpl, now)
   _diag.tacTicks = _diag.tacTicks + 1
   local pos, team, alive = {}, {}, {}
   if CFG.debug_messages and _diag.tacTicks == 5 then
@@ -1733,9 +1806,10 @@ local function onTacticalTick(tmpl)
       if cnt == 1 then
         local a = getAgentId(ag)
         safeLog(string.format(
-          "[AI-ENH][PROBE] type=%s id=%s human=%s alive=%s horse=%s",
+          "[AI-ENH][PROBE] type=%s id=%s active=%s human=%s alive=%s horse=%s",
           type(ag),
           tostring(a),
+          tostring(a and isActiveAgent(a, ag)),
           tostring(a and isHuman(a, ag)),
           tostring(a and isAlive(a, ag)),
           tostring(a and game.agent_get_horse(0, a))
@@ -1746,7 +1820,7 @@ local function onTacticalTick(tmpl)
   end
   for ag in game.agentsIt() do
     local a = getAgentId(ag)
-    if a and isHuman(a, ag) and isAlive(a, ag) and (game.agent_get_horse(0, a) or -1) < 0 then
+    if a and isActiveAgent(a, ag) and isHuman(a, ag) and isAlive(a, ag) and (game.agent_get_horse(0, a) or -1) < 0 then
       game.agent_get_position(1, a)
       local o = game.preg[1].o
       pos[a] = { o.x, o.y }
@@ -1848,7 +1922,10 @@ local TI_BEFORE_MISSION_START = -1
 local numTemplates = game.getNumTemplates()
 for i = 0, numTemplates - 1 do
   game.addTrigger(i, TI_BEFORE_MISSION_START, 0, 0, function()
-    return safeRun("resetBattleState", resetBattleState)
+    _lastMissionTmpl = i
+    _lastMissionTime = -1
+    _lastPlayerAgent = -1
+    return safeRun("resetBattleState", resetBattleState, "before_mission_start")
   end)
   game.addTrigger(i, 0, 0, 0, function()
     if not missionAnnounced then
