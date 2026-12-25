@@ -1,9 +1,4 @@
 -- main.lua
--- AI Enhancement: Utility AI + Action Sequences + Combat BT + Gang-Up Limiter
---                 + O(N) Spatial Grid + Commander BT Formation System
---                 + Auto Team Relation Checker (Allied Lord Support)
---                 + Safe Active-Agent Guard & Mission Transition Auto-Reset
-
 ---------------------------------------------------------------- WSE2 SAFETY SHIMS
 if type(game) == "table" and type(game.agentsIt) == "function" then
   local orig_agentsIt = game.agentsIt
@@ -1524,7 +1519,7 @@ local function updateFieldSteering(tmpl, alive, pos, team, grid, now)
                   _diag.steerBad = _diag.steerBad + 1
                   diagEvent("steer_bad",
                     string.format("STEER register write FAILED: wanted (%.1f,%.1f) got (%.1f,%.1f)", wx, wy, chk.x, chk
-                    .y))
+                      .y))
                 end
                 _diag.steers = _diag.steers + 1
                 if CFG.debug_messages and _diag.steerSamples < 6 then
